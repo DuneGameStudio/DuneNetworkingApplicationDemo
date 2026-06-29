@@ -5,6 +5,7 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsTestProject>true</IsTestProject>
+    <NoWarn>$(NoWarn);CS0067;CS0219;CS1998;CS8602</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
@@ -16,7 +17,10 @@
   <ItemGroup>
     <ProjectReference Include="..\..\DuneNetworking\DuneTransport\DuneTransport.csproj" />
     <ProjectReference Include="..\..\DuneNetworking\DuneSession\DuneSession.csproj" />
+    <ProjectReference Include="..\..\DuneNetworking\DunePresentation\DunePresentation.csproj" />
     <ProjectReference Include="..\..\DuneNetworkingApplicationInfrastructure\DuneApplication\DuneApplication.csproj" />
+    <ProjectReference Include="..\..\DuneNetworkingApplicationInfrastructure\DuneClient\DuneClient.csproj" />
+    <ProjectReference Include="..\..\DuneNetworkingApplicationInfrastructure\DuneServer\DuneServer.csproj" />
     <ProjectReference Include="..\DemoPackets\DemoPackets.csproj" />
   </ItemGroup>
 
