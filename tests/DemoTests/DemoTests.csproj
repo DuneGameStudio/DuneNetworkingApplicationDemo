@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsTestProject>true</IsTestProject>
+    <NoWarn>$(NoWarn);CS0067;CS0219;CS1998;CS8602</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.8.0" />
+    <PackageReference Include="xunit" Version="2.6.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.5.4" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\DuneNetworking\src\DuneTransport\DuneTransport.csproj" />
+    <ProjectReference Include="..\..\..\DuneNetworking\src\DuneSession\DuneSession.csproj" />
+    <ProjectReference Include="..\..\..\DuneNetworking\src\DunePresentation\DunePresentation.csproj" />
+    <ProjectReference Include="..\..\..\DuneNetworkingApplicationInfrastructure\src\DuneApplication\DuneApplication.csproj" />
+    <ProjectReference Include="..\..\..\DuneNetworkingApplicationInfrastructure\src\DuneClient\DuneClient.csproj" />
+    <ProjectReference Include="..\..\..\DuneNetworkingApplicationInfrastructure\src\DuneServer\DuneServer.csproj" />
+    <ProjectReference Include="..\..\src\DemoPackets\DemoPackets.csproj" />
+  </ItemGroup>
+
+</Project>

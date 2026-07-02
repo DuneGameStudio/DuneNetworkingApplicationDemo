@@ -8,7 +8,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\DuneNetworkingApplicationInfrastructure\DuneClient\DuneClient.csproj" />
+    <ProjectReference Include="..\..\..\DuneNetworkingApplicationInfrastructure\src\DuneServer\DuneServer.csproj" />
     <ProjectReference Include="..\DemoPackets\DemoPackets.csproj" />
   </ItemGroup>
 
