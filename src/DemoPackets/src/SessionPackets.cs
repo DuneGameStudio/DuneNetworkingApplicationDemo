@@ -23,7 +23,14 @@ namespace DemoPackets
 
         public override void WriteFieldsToBuffer(System.Span<byte> buffer, out int bytesWritten)
         {
-            int offset = 0;
+            // First write CorrelationId (16 bytes)
+            if (!TryWriteCorrelationId(buffer, out int cidWritten))
+            {
+                bytesWritten = 0;
+                return;
+            }
+            int offset = cidWritten;
+
             offset += PacketSerializationHelpers.WriteString(buffer.Slice(offset), Command);
             offset += PacketSerializationHelpers.WriteString(buffer.Slice(offset), SessionName);
             offset += PacketSerializationHelpers.WriteString(buffer.Slice(offset), TargetPeerName);
@@ -32,7 +39,15 @@ namespace DemoPackets
 
         public override bool ReadFieldsFromBuffer(System.ReadOnlySpan<byte> buffer, int length)
         {
-            int offset = 0;
+            // First read CorrelationId (16 bytes)
+            if (!TryReadCorrelationId(buffer.Slice(0, Math.Min(16, length)), out Guid cid))
+                return false;
+            CorrelationId = cid;
+
+            int offset = 16;
+            if (length < offset)
+                return false;
+
             if (!PacketSerializationHelpers.ReadString(buffer.Slice(offset), length - offset, out string cmd, out int c1)) return false;
             offset += c1;
             if (!PacketSerializationHelpers.ReadString(buffer.Slice(offset), length - offset, out string sname, out int c2)) return false;

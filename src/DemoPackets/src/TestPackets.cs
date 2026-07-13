@@ -19,14 +19,38 @@ namespace DemoPackets
 
         public override void WriteFieldsToBuffer(Span<byte> buffer, out int bytesWritten)
         {
+            // First write CorrelationId (16 bytes)
+            if (!TryWriteCorrelationId(buffer, out int cidWritten))
+            {
+                bytesWritten = 0;
+                return;
+            }
+            int offset = cidWritten;
+
+            // Then write Text
             var bytes = Encoding.UTF8.GetBytes(Text);
-            bytes.CopyTo(buffer);
-            bytesWritten = bytes.Length;
+            if (offset + bytes.Length > buffer.Length)
+            {
+                bytesWritten = 0;
+                return;
+            }
+            bytes.CopyTo(buffer.Slice(offset));
+            bytesWritten = offset + bytes.Length;
         }
 
         public override bool ReadFieldsFromBuffer(ReadOnlySpan<byte> buffer, int length)
         {
-            Text = Encoding.UTF8.GetString(buffer.Slice(0, length));
+            // First read CorrelationId (16 bytes)
+            if (!TryReadCorrelationId(buffer.Slice(0, Math.Min(16, length)), out Guid cid))
+                return false;
+            CorrelationId = cid;
+
+            int offset = 16;
+            if (length < offset)
+                return false;
+
+            // Then read Text
+            Text = Encoding.UTF8.GetString(buffer.Slice(offset, length - offset));
             return true;
         }
     }
@@ -45,14 +69,38 @@ namespace DemoPackets
 
         public override void WriteFieldsToBuffer(Span<byte> buffer, out int bytesWritten)
         {
+            // First write CorrelationId (16 bytes)
+            if (!TryWriteCorrelationId(buffer, out int cidWritten))
+            {
+                bytesWritten = 0;
+                return;
+            }
+            int offset = cidWritten;
+
+            // Then write Text
             var bytes = Encoding.UTF8.GetBytes(Text);
-            bytes.CopyTo(buffer);
-            bytesWritten = bytes.Length;
+            if (offset + bytes.Length > buffer.Length)
+            {
+                bytesWritten = 0;
+                return;
+            }
+            bytes.CopyTo(buffer.Slice(offset));
+            bytesWritten = offset + bytes.Length;
         }
 
         public override bool ReadFieldsFromBuffer(ReadOnlySpan<byte> buffer, int length)
         {
-            Text = Encoding.UTF8.GetString(buffer.Slice(0, length));
+            // First read CorrelationId (16 bytes)
+            if (!TryReadCorrelationId(buffer.Slice(0, Math.Min(16, length)), out Guid cid))
+                return false;
+            CorrelationId = cid;
+
+            int offset = 16;
+            if (length < offset)
+                return false;
+
+            // Then read Text
+            Text = Encoding.UTF8.GetString(buffer.Slice(offset, length - offset));
             return true;
         }
     }

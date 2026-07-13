@@ -11,6 +11,7 @@ using DunePresentation.Packet.Interfaces;
 using DuneTransport.Transport;
 using DemoPackets;
 using ClientType = DuneClient.DuneClient;
+using PipelineType = DuneClient.DuneClientPipeline;
 
 namespace DemoClient
 {
@@ -50,6 +51,7 @@ namespace DemoClient
     public sealed class DuneClientDemo : IDisposable
     {
         private readonly ClientType _client;
+        private readonly PipelineType _pipeline;
         private volatile RequestCorrelator? _correlator;
         private readonly CancellationTokenSource _cts;
         private int _disposed;
@@ -80,13 +82,36 @@ namespace DemoClient
         public DuneClientDemo(string address, int port)
         {
             // Build a registry that knows how to deserialize incoming packet types
+            // Handlers are no-ops: DuneClientPipeline.PacketHandler routes packets instead
             var registry = new PacketRegistry();
-            registry.RegisterHandler<PongResponse>(0x0002, _ => { });
-            registry.RegisterHandler<EchoPacket>(0x0003, HandleEcho);
-            registry.RegisterHandler<LoginResponse>(0x0005, _ => { });
-            registry.RegisterHandler<BroadcastMessage>(0x0007, HandleBroadcast);
+            registry.RegisterHandler<PongResponse>(0x0002, null!, _ => (pong) => { });
+            registry.RegisterHandler<EchoPacket>(0x0003, null!, _ => (echo) => { });
+            registry.RegisterHandler<LoginResponse>(0x0005, null!, _ => (login) => { });
+            registry.RegisterHandler<BroadcastMessage>(0x0007, null!, _ => (bc) => { });
 
             _client = new ClientType(registry);
+
+            // Set up client receive pipeline (Receive + Process threads)
+            // Replaces manual OnPacketReceived wiring, decrypt/deserialize, and re-arming
+            _pipeline = new PipelineType();
+            _pipeline.PacketHandler = packet =>
+            {
+                // Route correlated packets to correlator, others to demo handlers
+                if (packet is ICorrelatedPacket correlated && _correlator != null)
+                {
+                    _correlator.OnResponse(correlated);
+                }
+                else if (packet is EchoPacket echo)
+                {
+                    Log("ECHO: \"" + echo.Text + "\"");
+                }
+                else if (packet is BroadcastMessage msg)
+                {
+                    Log("BROADCAST [" + msg.Channel + "]: " + msg.Text);
+                }
+            };
+            _client.Pipeline = _pipeline;
+
             _cts = new CancellationTokenSource();
             _sendLock = new object();
             _username = "player" + Random.Shared.Next(UsernameSuffixMin, UsernameSuffixMax);
@@ -118,18 +143,6 @@ namespace DemoClient
 
             Log("Connecting as '" + _username + "' to " + address + ":" + port);
             _client.Connect(address, port);
-        }
-
-        /// <summary>Handles <see cref="EchoPacket"/> messages from the server.</summary>
-        void HandleEcho(EchoPacket echo)
-        {
-            Log("ECHO: \"" + echo.Text + "\"");
-        }
-
-        /// <summary>Handles <see cref="BroadcastMessage"/> from other peers.</summary>
-        void HandleBroadcast(BroadcastMessage msg)
-        {
-            Log("BROADCAST [" + msg.Channel + "]: " + msg.Text);
         }
 
         /// <summary>Processes expired correlation requests on a timer tick.</summary>
@@ -225,26 +238,9 @@ namespace DemoClient
 
         /// <summary>
         /// Handles a peer connection event: sets up the <see cref="RequestCorrelator"/>,
-        /// wires all transport and peer events, and sends a login request.
+        /// wires send-side and error metrics, and sends a login request.
+        /// Receive-side processing is handled by <see cref="PipelineType"/>.
         /// </summary>
-        /// <remarks>
-        /// <para>
-        /// Wires the full set of transport events:
-        /// <list type="bullet">
-        ///   <item><c>OnPacketReceived</c> -- decrypt/deserialize, feed correlator</item>
-        ///   <item><c>OnPacketReceiveFailed</c> -- log error, fail pending on disconnect</item>
-        ///   <item><c>OnPacketSent</c> -- increment sent counter (new)</item>
-        ///   <item><c>OnPacketSendFailed</c> -- increment send-fail counter, release segment (new)</item>
-        /// </list>
-        /// </para>
-        /// <para>
-        /// Wires peer events:
-        /// <list type="bullet">
-        ///   <item><c>OnSerializeFailed</c> -- increment serialize-fail counter (new)</item>
-        ///   <item><c>OnDeserializeFailed</c> -- increment deserialize-fail counter (new)</item>
-        /// </list>
-        /// </para>
-        /// </remarks>
         void OnPeerConnected(IManagedPeer managedPeer)
         {
             Log("Peer connected, setting up correlator");
@@ -266,34 +262,7 @@ namespace DemoClient
                 _correlator?.OnConnectionLost();
             };
 
-            // Wire receive callback: decrypt/deserialize -> feed correlator
-            transport.OnPacketReceived += (t, args, segment) =>
-            {
-                // Peer may have been disconnected/disposed between receive and callback
-                if (!peer.IsConnected)
-                {
-                    segment.Release();
-                    return;
-                }
-
-                var result = peer.DecryptAndDeserialize(segment);
-                if (result.HasValue && result.Value.Packet is ICorrelatedPacket correlated)
-                    _correlator?.OnResponse(correlated);
-
-                // Re-arm receive if still connected
-                if (peer.IsConnected)
-                    transport.ReceiveAsync();
-            };
-
-            transport.OnPacketReceiveFailed += (t, error) =>
-            {
-                Log("Receive failed: " + error);
-                if (error == TransportError.SocketDisconnected)
-                    _correlator?.OnConnectionLost();
-            };
-
-            // ── NEW: Wire previously missing transport events ──
-
+            // Wire send metrics (receive is handled by DuneClientPipeline)
             transport.OnPacketSent += _ =>
             {
                 Interlocked.Increment(ref _packetSentCount);
@@ -307,8 +276,6 @@ namespace DemoClient
                 segment.Release();
             };
 
-            // ── NEW: Wire previously missing peer events ──
-
             peer.OnSerializeFailed += err =>
             {
                 Interlocked.Increment(ref _serializeFailCount);
@@ -321,7 +288,7 @@ namespace DemoClient
                 Log("Deserialize failed: " + err + " (total: " + Volatile.Read(ref _deserializeFailCount) + ")");
             };
 
-            // ── Send login first, then proceed with pings/session commands ──
+            // Send login first, then proceed with pings/session commands
             var login = new LoginRequest { Username = _username, AuthToken = "demo-token" };
             _correlator.SendRequest<LoginRequest, LoginResponse>(login, TimeSpan.FromSeconds(5), result =>
             {
@@ -336,9 +303,6 @@ namespace DemoClient
                     Log("Login failed: " + (result.Success ? result.Response!.Message : result.FailureReason));
                 }
             });
-
-            // Arm initial receive
-            transport.ReceiveAsync();
         }
 
         /// <summary>

@@ -36,6 +36,11 @@ namespace DemoPackets
         public void WriteFieldsToBuffer(Span<byte> buffer, out int bytesWritten)
         {
             var bytes = Encoding.UTF8.GetBytes(Text);
+            if (bytes.Length > buffer.Length)
+            {
+                bytesWritten = 0;
+                return;
+            }
             bytes.CopyTo(buffer);
             bytesWritten = bytes.Length;
         }

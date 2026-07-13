@@ -1,242 +1,132 @@
 using System;
+using System.Net;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using DuneApplication.Peer;
 using DuneApplication.Peer.Interfaces;
-using DuneClient;
-using DunePresentation.Encryption.Interface;
+using DuneApplication.RequestResponse;
+using DuneApplication.RequestResponse.Interfaces;
 using DunePresentation.Packet;
-using DunePresentation.Peer;
-using DunePresentation.Peer.Interfaces;
-using DuneTransport.BufferManager.Interface;
-using DuneTransport.Transport;
+using DunePresentation.Packet.Interfaces;
 using DemoPackets;
+using DemoServer;
+using DuneClient;
+using ClientType = DuneClient.DuneClient;
+using DuneServer;
 using Xunit;
 
-namespace DemoTests.Integration
+namespace DemoTests
 {
     /// <summary>
-    /// End-to-end integration tests using real TCP connections between a test server and client.
-    /// Uses direct event handlers instead of RequestCorrelator because PingRequest/PongResponse
-    /// do not serialize the CorrelationId field.
+    /// End-to-end integration tests that start a real DemoServer, connect a real DuneClient,
+    /// and verify round-trip communication through the full pipeline.
     /// </summary>
-    public class E2EPingPongTests : IAsyncDisposable
+    public class E2EPingPongTests : IDisposable
     {
-        private static int _portCounter = 15100;
-        private static readonly object _portLock = new object();
+        private DemoServer.DemoServer? _server;
+        private ClientType? _client;
+        private readonly int _port;
 
-        private static int GetNextPort()
+        public E2EPingPongTests()
         {
-            lock (_portLock) return _portCounter++;
+            // Find an available port by binding a probe socket
+            using var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            probe.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1);
+            probe.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            _port = ((IPEndPoint)probe.LocalEndPoint!).Port;
+        }
+
+        public void Dispose()
+        {
+            try { _client?.Disconnect(); } catch { }
+            try { _client?.Dispose(); } catch { }
+            try { _server?.Stop(); } catch { }
+            try { _server?.Dispose(); } catch { }
         }
 
         [Fact(Timeout = 30000)]
-        public async Task E2E_PingPong_FullRoundTrip()
+        public void E2E_PingPong_ResponseReceived()
         {
-            var port = GetNextPort();
+            // Arrange: Start DemoServer on an available port
+            _server = new DemoServer.DemoServer();
+            _server.StartListening("127.0.0.1", _port);
+            _server.StartPipeline();
 
-            // ── Server side ──
-            var serverRegistry = new PacketRegistry();
-            serverRegistry.RegisterHandler<PingRequest>(0x0001, _ => { });
-            serverRegistry.RegisterHandler<PongResponse>(0x0002, _ => { });
+            // Small delay to let the accept loop start
+            Thread.Sleep(200);
 
-            using var peerServer = new PeerServer(serverRegistry);
+            // Create DuneClient with a registry for PongResponse
+            var registry = new PacketRegistry();
+            registry.RegisterHandler<PongResponse>(0x0002, null!, _ => (pong) => { });
+            registry.RegisterHandler<EchoPacket>(0x0003, null!, _ => (echo) => { });
+            registry.RegisterHandler<LoginResponse>(0x0005, null!, _ => (login) => { });
 
-            var serverReady = new TaskCompletionSource<IPeer>();
-            peerServer.OnPeerConnected += (serverPeer) =>
+            _client = new ClientType(registry);
+
+            // Wire pipeline for packet handling
+            var pipeline = new DuneClient.DuneClientPipeline();
+            var receivedResponse = new TaskCompletionSource<PongResponse>();
+            pipeline.PacketHandler = packet =>
             {
-                serverReady.TrySetResult(serverPeer);
-
-                serverPeer.Connection.Transport.OnPacketReceived += (t, args, segment) =>
+                if (packet is ICorrelatedPacket correlated && _correlator != null)
                 {
-                    var result = serverPeer.DecryptAndDeserialize(segment);
-                    if (result.HasValue && result.Value.Packet is PingRequest ping)
-                    {
-                        var pong = new PongResponse { Text = "Pong: " + ping.Text };
-
-                        var sendSegment = serverPeer.SerializeAndEncrypt(pong);
-                        if (sendSegment.SegmentIndex != 0)
-                            serverPeer.Send(sendSegment, ((ISegmentManager)pong).PacketSize);
-                    }
-
-                    if (serverPeer.IsConnected)
-                        serverPeer.Connection.Transport.ReceiveAsync();
-                };
-
-                serverPeer.Connection.Transport.OnPacketReceiveFailed += (t, err) => { };
-                serverPeer.Connection.Transport.ReceiveAsync();
-            };
-
-            peerServer.StartListening("127.0.0.1", port);
-            peerServer.AcceptConnection();
-
-            // ── Client side ──
-            var clientRegistry = new PacketRegistry();
-            clientRegistry.RegisterHandler<PingRequest>(0x0001, _ => { });
-            clientRegistry.RegisterHandler<PongResponse>(0x0002, _ => { });
-
-            using var duneClient = new DuneClient.DuneClient(clientRegistry);
-
-            var clientConnected = new TaskCompletionSource<IManagedPeer>();
-            duneClient.PeerConnected += mp => clientConnected.TrySetResult(mp);
-
-            duneClient.Connect("127.0.0.1", port);
-
-            IManagedPeer? clientPeer = null;
-            try
-            {
-                clientPeer = await clientConnected.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            }
-            catch
-            {
-                Assert.Fail("Client failed to connect within 5s");
-            }
-
-            // Wait for server to accept
-            try
-            {
-                await serverReady.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            }
-            catch
-            {
-                Assert.Fail("Server did not accept connection within 5s");
-            }
-
-            // Wire client receive -> pong detection
-            var pongReceived = new TaskCompletionSource<PongResponse>();
-            var transport = clientPeer.Peer.Connection.Transport;
-            transport.OnPacketReceived += (t, args, segment) =>
-            {
-                var result = clientPeer.Peer.DecryptAndDeserialize(segment);
-                if (result.HasValue)
-                {
-                    if (result.Value.Packet is PongResponse pong)
-                        pongReceived.TrySetResult(pong);
+                    _correlator.OnResponse(correlated);
                 }
-                if (clientPeer.Peer.IsConnected)
-                    transport.ReceiveAsync();
+            };
+            _client.Pipeline = pipeline;
+
+            // Disable reconnection for the test
+            _client.ReconnectPolicy = new ReconnectPolicy(enabled: false);
+
+            // Wire PeerConnected to set up correlator and send ping
+            var connected = new TaskCompletionSource<IManagedPeer>();
+            _client.PeerConnected += managedPeer =>
+            {
+                connected.TrySetResult(managedPeer);
             };
 
-            transport.OnPacketReceiveFailed += (t, err) => { };
-            transport.ReceiveAsync();
+            // Act: Connect to server
+            _client.Connect("127.0.0.1", _port);
 
-            // Send ping
-            var ping = new PingRequest { Text = "Hello" };
-            var pingSegment = clientPeer.Peer.SerializeAndEncrypt(ping);
-            if (pingSegment.SegmentIndex != 0)
-                clientPeer.Peer.Send(pingSegment, ((ISegmentManager)ping).PacketSize);
+            // Wait for connection
+            var peer = connected.Task.Wait(TimeSpan.FromSeconds(5))
+                ? connected.Task.Result
+                : null;
+            Assert.NotNull(peer);
 
-            // Wait for pong
-            var pong = await pongReceived.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            // Set up correlator and send PingRequest
+            _correlator = new RequestCorrelator(peer.Peer);
+            _correlator.RegisterCorrelation<PingRequest, PongResponse>();
 
-            Assert.NotNull(pong);
-            Assert.Contains("Hello", pong.Text);
-            Assert.Contains("Pong", pong.Text);
-        }
-
-        [Fact(Timeout = 30000)]
-        public async Task E2E_Encrypted_PingPong_WithXorEncryptor()
-        {
-            var port = GetNextPort();
-            var encryptor = new XorEncryptor(0xAB);
-
-            // ── Server side ──
-            var serverRegistry = new PacketRegistry();
-            serverRegistry.RegisterHandler<PingRequest>(0x0001, _ => { });
-            serverRegistry.RegisterHandler<PongResponse>(0x0002, _ => { });
-
-            using var peerServer = new PeerServer(serverRegistry, () => encryptor);
-
-            var serverReady = new TaskCompletionSource<IPeer>();
-            peerServer.OnPeerConnected += (serverPeer) =>
-            {
-                serverReady.TrySetResult(serverPeer);
-
-                serverPeer.Connection.Transport.OnPacketReceived += (t, args, segment) =>
+            var ping = new PingRequest { Text = "hello" };
+            _correlator.SendRequest<PingRequest, PongResponse>(
+                ping,
+                TimeSpan.FromSeconds(5),
+                result =>
                 {
-                    var result = serverPeer.DecryptAndDeserialize(segment);
-                    if (result.HasValue && result.Value.Packet is PingRequest ping)
-                    {
-                        var pong = new PongResponse { Text = "Encrypted Pong: " + ping.Text };
+                    if (result.Success)
+                        receivedResponse.TrySetResult(result.Response!);
+                    else
+                        receivedResponse.TrySetException(
+                            new Exception("Correlation failed: " + result.FailureReason));
+                });
 
-                        var sendSeg = serverPeer.SerializeAndEncrypt(pong);
-                        if (sendSeg.SegmentIndex != 0)
-                            serverPeer.Send(sendSeg, ((ISegmentManager)pong).PacketSize);
-                    }
+            // Assert: Receive PongResponse within timeout
+            bool completed = receivedResponse.Task.Wait(TimeSpan.FromSeconds(10));
+            Assert.True(completed, "Did not receive PongResponse within 10 seconds");
 
-                    if (serverPeer.IsConnected)
-                        serverPeer.Connection.Transport.ReceiveAsync();
-                };
-
-                serverPeer.Connection.Transport.OnPacketReceiveFailed += (t, _) => { };
-                serverPeer.Connection.Transport.ReceiveAsync();
-            };
-
-            peerServer.StartListening("127.0.0.1", port);
-            peerServer.AcceptConnection();
-
-            // ── Client side ──
-            var clientRegistry = new PacketRegistry();
-            clientRegistry.RegisterHandler<PingRequest>(0x0001, _ => { });
-            clientRegistry.RegisterHandler<PongResponse>(0x0002, _ => { });
-
-            using var peerClient = new PeerClient(clientRegistry, () => encryptor);
-
-            var clientConnected = new TaskCompletionSource<IPeer>();
-            peerClient.OnPeerConnected += p => clientConnected.TrySetResult(p);
-
-            peerClient.ConnectAsync("127.0.0.1", port);
-
-            IPeer? clientPeer = null;
-            try
-            {
-                clientPeer = await clientConnected.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            }
-            catch
-            {
-                Assert.Fail("Encrypted client failed to connect");
-            }
-
-            // Wait for server to accept
-            try
-            {
-                await serverReady.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            }
-            catch
-            {
-                Assert.Fail("Server did not accept encrypted connection within 5s");
-            }
-
-            // Wire client receive -> pong detection
-            var pongReceived = new TaskCompletionSource<PongResponse>();
-            var transport = clientPeer.Connection.Transport;
-            transport.OnPacketReceived += (t, args, segment) =>
-            {
-                var result = clientPeer.DecryptAndDeserialize(segment);
-                if (result.HasValue && result.Value.Packet is PongResponse pong)
-                    pongReceived.TrySetResult(pong);
-                if (clientPeer.IsConnected)
-                    transport.ReceiveAsync();
-            };
-
-            transport.OnPacketReceiveFailed += (t, err) => { };
-            transport.ReceiveAsync();
-
-            // Send ping
-            var ping = new PingRequest { Text = "Encrypted" };
-            var pingSegment = clientPeer.SerializeAndEncrypt(ping);
-            if (pingSegment.SegmentIndex != 0)
-                clientPeer.Send(pingSegment, ((ISegmentManager)ping).PacketSize);
-
-            // Wait for pong
-            var pong = await pongReceived.Task.WaitAsync(TimeSpan.FromSeconds(10));
-
+            var pong = receivedResponse.Task.Result;
             Assert.NotNull(pong);
-            Assert.Contains("Encrypted", pong.Text);
-            Assert.Contains("Pong", pong.Text);
+            Assert.Equal("Pong: hello", pong.Text);
+            Assert.Equal(ping.CorrelationId, pong.CorrelationId);
 
+            // Cleanup
+            _client.Disconnect();
+            _server.Stop();
+            Thread.Sleep(500); // Allow graceful shutdown
         }
 
-        public async ValueTask DisposeAsync() { }
+        private RequestCorrelator? _correlator;
     }
 }

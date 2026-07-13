@@ -25,7 +25,8 @@ namespace DemoPackets
         public static int WriteString(Span<byte> dest, string value)
         {
             var bytes = Encoding.UTF8.GetBytes(value);
-            if (bytes.Length > 0xFF) throw new ArgumentOutOfRangeException();
+            if (bytes.Length > 0xFF) throw new ArgumentOutOfRangeException(nameof(value), "String exceeds 255 bytes");
+            if (bytes.Length + 1 > dest.Length) throw new ArgumentOutOfRangeException(nameof(dest), "Buffer too small for serialized string");
             dest[0] = (byte)bytes.Length;
             bytes.CopyTo(dest.Slice(1));
             return bytes.Length + 1;

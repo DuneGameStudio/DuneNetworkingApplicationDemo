@@ -22,6 +22,7 @@
     <ProjectReference Include="..\..\..\DuneNetworkingApplicationInfrastructure\src\DuneClient\DuneClient.csproj" />
     <ProjectReference Include="..\..\..\DuneNetworkingApplicationInfrastructure\src\DuneServer\DuneServer.csproj" />
     <ProjectReference Include="..\..\src\DemoPackets\DemoPackets.csproj" />
+    <ProjectReference Include="..\..\src\DemoServer\DemoServer.csproj" />
   </ItemGroup>
 
 </Project>

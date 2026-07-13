@@ -18,7 +18,15 @@ namespace DemoPackets
 
         public override void WriteFieldsToBuffer(System.Span<byte> buffer, out int bytesWritten)
         {
-            int offset = 0;
+            // First write CorrelationId (16 bytes)
+            if (!TryWriteCorrelationId(buffer, out int cidWritten))
+            {
+                bytesWritten = 0;
+                return;
+            }
+            int offset = cidWritten;
+
+            // Then write Username and AuthToken
             offset += PacketSerializationHelpers.WriteString(buffer.Slice(offset), Username);
             offset += PacketSerializationHelpers.WriteString(buffer.Slice(offset), AuthToken);
             bytesWritten = offset;
@@ -26,12 +34,25 @@ namespace DemoPackets
 
         public override bool ReadFieldsFromBuffer(System.ReadOnlySpan<byte> buffer, int length)
         {
-            int offset = 0;
-            if (!PacketSerializationHelpers.ReadString(buffer.Slice(offset), length - offset, out string username, out int consumed)) return false;
-            offset += consumed;
-            if (!PacketSerializationHelpers.ReadString(buffer.Slice(offset), length - offset, out string authToken, out _)) return false;
+            // First read CorrelationId (16 bytes)
+            if (!TryReadCorrelationId(buffer.Slice(0, Math.Min(16, length)), out Guid cid))
+                return false;
+            CorrelationId = cid;
+
+            int offset = 16;
+            if (length < offset)
+                return false;
+
+            // Then read Username and AuthToken
+            if (!PacketSerializationHelpers.ReadString(buffer.Slice(offset), length - offset, out string username, out int uRead))
+                return false;
+            offset += uRead;
             Username = username;
+
+            if (!PacketSerializationHelpers.ReadString(buffer.Slice(offset), length - offset, out string authToken, out _))
+                return false;
             AuthToken = authToken;
+
             return true;
         }
     }
@@ -50,17 +71,46 @@ namespace DemoPackets
 
         public override void WriteFieldsToBuffer(System.Span<byte> buffer, out int bytesWritten)
         {
-            buffer[0] = (byte)(Accepted ? 1 : 0);
-            int offset = 1;
-            offset += PacketSerializationHelpers.WriteString(buffer.Slice(offset), Message);
+            // First write CorrelationId (16 bytes)
+            if (!TryWriteCorrelationId(buffer, out int cidWritten))
+            {
+                bytesWritten = 0;
+                return;
+            }
+            int offset = cidWritten;
+
+            // Then write Accepted byte and Message
+            if (offset >= buffer.Length)
+            {
+                bytesWritten = 0;
+                return;
+            }
+            buffer[offset] = (byte)(Accepted ? 1 : 0);
+            offset++;
+
+            int mOffset = PacketSerializationHelpers.WriteString(buffer.Slice(offset), Message);
+            offset += mOffset;
+
             bytesWritten = offset;
         }
 
         public override bool ReadFieldsFromBuffer(System.ReadOnlySpan<byte> buffer, int length)
         {
-            if (length < 1) return false;
-            Accepted = buffer[0] != 0;
-            if (!PacketSerializationHelpers.ReadString(buffer.Slice(1), length - 1, out string msg, out _)) return false;
+            // First read CorrelationId (16 bytes)
+            if (!TryReadCorrelationId(buffer.Slice(0, Math.Min(16, length)), out Guid cid))
+                return false;
+            CorrelationId = cid;
+
+            int offset = 16;
+            if (length < offset + 1)
+                return false;
+
+            // Then read Accepted byte and Message
+            Accepted = buffer[offset] != 0;
+            offset++;
+
+            if (!PacketSerializationHelpers.ReadString(buffer.Slice(offset), length - offset, out string msg, out _))
+                return false;
             Message = msg;
             return true;
         }
