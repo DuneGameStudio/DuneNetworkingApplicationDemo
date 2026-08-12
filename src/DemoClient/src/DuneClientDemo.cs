@@ -1,14 +1,17 @@
 using System;
-using System.Collections.Generic;
 using System.Net.Sockets;
 using System.Threading;
+using System.Threading.Tasks;
 using DuneApplication.Peer;
 using DuneApplication.Peer.Interfaces;
 using DuneApplication.RequestResponse;
 using DuneApplication.RequestResponse.Interfaces;
+using DunePresentation.Encryption.Interface;
 using DunePresentation.Packet;
 using DunePresentation.Packet.Interfaces;
+using DuneTransport.BufferManager;
 using DuneTransport.Transport;
+using DuneTransport.Transport.Interface;
 using DemoPackets;
 using ClientType = DuneClient.DuneClient;
 using PipelineType = DuneClient.DuneClientPipeline;
@@ -43,16 +46,15 @@ namespace DemoClient
     /// <see cref="RequestCorrelator.PendingRequests"/> introspection.
     /// </para>
     /// <para>
-    /// <b>Limitation:</b> DuneClient constructs its own PeerClient without an encryptor
-    /// factory parameter, so client-side encryption is not possible through the
-    /// infrastructure DuneClient.
+    /// Accepts an optional <c>encryptorFactory</c> for client-side encryption.
+    /// When provided, the factory is invoked once per connection to produce
+    /// an <see cref="IPacketEncryptor"/> instance (e.g., <see cref="XorEncryptor"/>).
     /// </para>
     /// </remarks>
-    public sealed class DuneClientDemo : IDisposable
+    public sealed class DuneClientDemo : IDisposable, IAsyncDisposable
     {
         private readonly ClientType _client;
         private readonly PipelineType _pipeline;
-        private volatile RequestCorrelator? _correlator;
         private readonly CancellationTokenSource _cts;
         private int _disposed;
         private readonly Timer _timeoutTimer;
@@ -70,16 +72,18 @@ namespace DemoClient
         private const int UsernameSuffixMin = 1000;
         private const int UsernameSuffixMax = 9999;
         private const int PingTimerInitialDelaySeconds = 3;
-        private const int PingTimerIntervalSeconds = 10000;
+        private const int PingTimerIntervalSeconds = 10;
         private const int SessionTimerInitialDelaySeconds = 8;
-        private const int SessionTimerIntervalSeconds = 10000;
+        private const int SessionTimerIntervalSeconds = 10;
 
         /// <summary>
         /// Creates a new demo client configured to connect to the specified endpoint.
         /// </summary>
         /// <param name="address">Server IP address.</param>
         /// <param name="port">Server port.</param>
-        public DuneClientDemo(string address, int port)
+        /// <param name="encryptorFactory">Optional factory for per-connection encryption (e.g., XorEncryptor for --encrypt).</param>
+        /// <param name="correlationStrategyFactory">Optional factory for per-connection correlation strategy.</param>
+        public DuneClientDemo(string address, int port, Func<IPacketEncryptor>? encryptorFactory = null, Func<ICorrelationStrategy>? correlationStrategyFactory = null)
         {
             // Build a registry that knows how to deserialize incoming packet types
             // Handlers are no-ops: DuneClientPipeline.PacketHandler routes packets instead
@@ -89,17 +93,17 @@ namespace DemoClient
             registry.RegisterHandler<LoginResponse>(0x0005, null!, _ => (login) => { });
             registry.RegisterHandler<BroadcastMessage>(0x0007, null!, _ => (bc) => { });
 
-            _client = new ClientType(registry);
+            _client = new ClientType(registry, encryptorFactory, correlationStrategyFactory);
 
             // Set up client receive pipeline (Receive + Process threads)
             // Replaces manual OnPacketReceived wiring, decrypt/deserialize, and re-arming
             _pipeline = new PipelineType();
             _pipeline.PacketHandler = packet =>
             {
-                // Route correlated packets to correlator, others to demo handlers
-                if (packet is ICorrelatedPacket correlated && _correlator != null)
+                // Route correlated packets to DuneClient's correlator, others to demo handlers
+                if (packet is ICorrelatedPacket correlated && _client.Correlator != null)
                 {
-                    _correlator.OnResponse(correlated);
+                    _client.Correlator.OnResponse(correlated);
                 }
                 else if (packet is EchoPacket echo)
                 {
@@ -148,12 +152,13 @@ namespace DemoClient
         /// <summary>Processes expired correlation requests on a timer tick.</summary>
         void ProcessTimeouts(object? state)
         {
-            if (Volatile.Read(ref _disposed) == 1 || _correlator == null)
-                return;
-            _correlator.ProcessTimeouts(DateTimeOffset.UtcNow);
+            if (Volatile.Read(ref _disposed) == 1) return;
+            var correlator = _client.Correlator;
+            if (correlator == null) return;
+            correlator.ProcessTimeouts(DateTimeOffset.UtcNow);
 
             // Log pending request count for visibility
-            int pending = _correlator.PendingRequests.Count;
+            int pending = correlator.PendingCount;
             if (pending > 0)
                 Log("Pending requests: " + pending);
         }
@@ -170,7 +175,8 @@ namespace DemoClient
         /// </summary>
         void RunSessionCommands(object? state)
         {
-            if (Volatile.Read(ref _disposed) == 1 || _correlator == null || !_loggedIn)
+            var correlator = _client.Correlator;
+            if (Volatile.Read(ref _disposed) == 1 || correlator == null || !_loggedIn)
             {
                 Log("Skipping session commands (not logged in or disposed)");
                 _sessionTimer.Change(Timeout.Infinite, Timeout.Infinite);
@@ -179,17 +185,28 @@ namespace DemoClient
 
             lock (_sendLock)
             {
-                // Create a session
+                // Create two sessions
                 SendCorrelated<SessionCommand, PongResponse>(
                     new SessionCommand { Command = "create", SessionName = "room-" + _username },
                     TimeSpan.FromSeconds(5),
                     result => Log("CREATE session: " + (result.Success ? result.Response!.Text : result.FailureReason)));
 
-                // Join it
+                SendCorrelated<SessionCommand, PongResponse>(
+                    new SessionCommand { Command = "create", SessionName = "room2-" + _username },
+                    TimeSpan.FromSeconds(5),
+                    result => Log("CREATE session: " + (result.Success ? result.Response!.Text : result.FailureReason)));
+
+                // Join first session
                 SendCorrelated<SessionCommand, PongResponse>(
                     new SessionCommand { Command = "join", SessionName = "room-" + _username },
                     TimeSpan.FromSeconds(5),
                     result => Log("JOIN session: " + (result.Success ? result.Response!.Text : result.FailureReason)));
+
+                // Move to second session
+                SendCorrelated<SessionCommand, PongResponse>(
+                    new SessionCommand { Command = "move", SessionName = "room2-" + _username },
+                    TimeSpan.FromSeconds(5),
+                    result => Log("MOVE session: " + (result.Success ? result.Response!.Text : result.FailureReason)));
 
                 // List sessions
                 SendCorrelated<SessionCommand, PongResponse>(
@@ -197,15 +214,20 @@ namespace DemoClient
                     TimeSpan.FromSeconds(5),
                     result => Log("LIST sessions: " + (result.Success ? result.Response!.Text : result.FailureReason)));
 
-                // Leave it
+                // Leave
                 SendCorrelated<SessionCommand, PongResponse>(
                     new SessionCommand { Command = "leave", SessionName = "", TargetPeerName = "" },
                     TimeSpan.FromSeconds(5),
                     result => Log("LEAVE session: " + (result.Success ? result.Response!.Text : result.FailureReason)));
 
-                // Destroy it
+                // Destroy both
                 SendCorrelated<SessionCommand, PongResponse>(
                     new SessionCommand { Command = "destroy", SessionName = "room-" + _username },
+                    TimeSpan.FromSeconds(5),
+                    result => Log("DESTROY session: " + (result.Success ? result.Response!.Text : result.FailureReason)));
+
+                SendCorrelated<SessionCommand, PongResponse>(
+                    new SessionCommand { Command = "destroy", SessionName = "room2-" + _username },
                     TimeSpan.FromSeconds(5),
                     result => Log("DESTROY session: " + (result.Success ? result.Response!.Text : result.FailureReason)));
 
@@ -219,9 +241,9 @@ namespace DemoClient
                     TimeSpan.FromSeconds(60),
                     _ => Log("cancel-me-2 completed"));
 
-                Log("Pending before cancel: " + _correlator!.PendingRequests.Count);
-                _correlator.ClearPendingRequests();
-                Log("Pending after clear: " + _correlator.PendingRequests.Count);
+                Log("Pending before cancel: " + correlator.PendingCount);
+                correlator.ClearPendingRequests();
+                Log("Pending after clear: " + correlator.PendingCount);
 
                 _sessionTimer.Change(Timeout.Infinite, Timeout.Infinite);
             }
@@ -232,70 +254,81 @@ namespace DemoClient
             where TReq : class, ICorrelatedPacket, IPacket
             where TRes : class, ICorrelatedPacket
         {
-            if (_correlator == null) return;
-            _correlator.SendRequest<TReq, TRes>(request, timeout, callback);
+            var correlator = _client.Correlator;
+            if (correlator == null) return;
+            correlator.SendRequest<TReq, TRes>(request, timeout, callback);
         }
 
         /// <summary>
-        /// Handles a peer connection event: sets up the <see cref="RequestCorrelator"/>,
+        /// Handles a peer connection event: registers correlations on <see cref="ClientType.Correlator"/>,
         /// wires send-side and error metrics, and sends a login request.
-        /// Receive-side processing is handled by <see cref="PipelineType"/>.
+        /// Receive-side processing and correlator lifecycle are handled by <see cref="ClientType"/>.
         /// </summary>
         void OnPeerConnected(IManagedPeer managedPeer)
         {
-            Log("Peer connected, setting up correlator");
+            Log("Peer connected");
 
             var peer = managedPeer.Peer;
             var transport = peer.Connection.Transport;
 
-            // Dispose previous correlator (from prior connection/reconnect) to prevent leak
-            _correlator?.Dispose();
-            _correlator = new RequestCorrelator(peer, new CorrelationStrategy());
-            _correlator.RegisterCorrelation<PingRequest, PongResponse>();
-            _correlator.RegisterCorrelation<LoginRequest, LoginResponse>();
-            _correlator.RegisterCorrelation<SessionCommand, PongResponse>();
-            _correlator.OnRequestTimeout += req => Log("Timeout: " + req.CorrelationId);
-
-            // Wire connection loss to fail pending requests
-            peer.Connection.OnDisconnected += () =>
+            // Use DuneClient's correlator (already wired with ExternalSendCallback for
+            // pipeline-integrated, ordered, single-flight sends).
+            var correlator = _client.Correlator;
+            if (correlator != null)
             {
-                _correlator?.OnConnectionLost();
-            };
+                correlator.RegisterCorrelation<PingRequest, PongResponse>();
+                correlator.RegisterCorrelation<LoginRequest, LoginResponse>();
+                correlator.RegisterCorrelation<SessionCommand, PongResponse>();
+                correlator.OnRequestTimeout += req => Log("Timeout: " + req.CorrelationId);
+            }
 
             // Wire send metrics (receive is handled by DuneClientPipeline)
-            transport.OnPacketSent += _ =>
+            Action<ITransport> onPacketSent = _ =>
             {
                 Interlocked.Increment(ref _packetSentCount);
                 Log("Packet sent (total: " + Volatile.Read(ref _packetSentCount) + ")");
             };
 
-            transport.OnPacketSendFailed += (t, segment, error) =>
+            Action<ITransport, Segment, TransportError> onPacketSendFailed = (t, segment, error) =>
             {
                 Interlocked.Increment(ref _packetSendFailCount);
                 Log("Send failed: " + error + " (total: " + Volatile.Read(ref _packetSendFailCount) + ")");
                 segment.Release();
             };
 
-            peer.OnSerializeFailed += err =>
+            Action<PacketError> onSerializeFailed = err =>
             {
                 Interlocked.Increment(ref _serializeFailCount);
                 Log("Serialize failed: " + err + " (total: " + Volatile.Read(ref _serializeFailCount) + ")");
             };
 
-            peer.OnDeserializeFailed += err =>
+            Action<PacketError> onDeserializeFailed = err =>
             {
                 Interlocked.Increment(ref _deserializeFailCount);
                 Log("Deserialize failed: " + err + " (total: " + Volatile.Read(ref _deserializeFailCount) + ")");
             };
 
+            transport.OnPacketSent += onPacketSent;
+            transport.OnPacketSendFailed += onPacketSendFailed;
+            peer.OnSerializeFailed += onSerializeFailed;
+            peer.OnDeserializeFailed += onDeserializeFailed;
+
+            // Unwire on disconnect
+            peer.Connection.OnDisconnected += () =>
+            {
+                transport.OnPacketSent -= onPacketSent;
+                transport.OnPacketSendFailed -= onPacketSendFailed;
+                peer.OnSerializeFailed -= onSerializeFailed;
+                peer.OnDeserializeFailed -= onDeserializeFailed;
+            };
+
             // Send login first, then proceed with pings/session commands
             var login = new LoginRequest { Username = _username, AuthToken = "demo-token" };
-            _correlator.SendRequest<LoginRequest, LoginResponse>(login, TimeSpan.FromSeconds(5), result =>
+            correlator?.SendRequest<LoginRequest, LoginResponse>(login, TimeSpan.FromSeconds(5), result =>
             {
                 if (result.Success && result.Response!.Accepted)
                 {
                     _loggedIn = true;
-                    managedPeer.Metadata["Username"] = _username;
                     Log("Login accepted: " + result.Response.Message);
                 }
                 else
@@ -313,7 +346,8 @@ namespace DemoClient
         {
             lock (_sendLock)
             {
-                if (Volatile.Read(ref _disposed) == 1 || _correlator == null || _client.CurrentPeer == null)
+                var correlator = _client.Correlator;
+                if (Volatile.Read(ref _disposed) == 1 || correlator == null || _client.CurrentPeer == null)
                     return;
 
                 if (_pingCount >= MaxPings)
@@ -328,7 +362,7 @@ namespace DemoClient
                 var ping = new PingRequest { Text = "Ping " + _pingCount + " from " + _username };
                 Log("Sending #" + _pingCount + ": \"" + ping.Text + "\"");
 
-                _correlator.SendRequest<PingRequest, PongResponse>(ping, TimeSpan.FromSeconds(5), result =>
+                correlator.SendRequest<PingRequest, PongResponse>(ping, TimeSpan.FromSeconds(5), result =>
                 {
                     if (result.Success)
                         Log("Received: \"" + result.Response!.Text + "\" (latency: " + result.Elapsed.TotalMilliseconds.ToString("F1") + "ms)");
@@ -345,7 +379,7 @@ namespace DemoClient
         }
 
         /// <summary>Logs disconnection events.</summary>
-        void OnPeerDisconnected(SocketError error)
+        void OnPeerDisconnected(DisconnectReason error)
         {
             Log("Disconnected (error: " + error + ")");
         }
@@ -366,8 +400,24 @@ namespace DemoClient
             _timeoutTimer.Dispose();
             _sendTimer.Dispose();
             _sessionTimer.Dispose();
-            _correlator?.Dispose();
-            _client.Dispose();
+            _client.Dispose(); // DuneClient manages the correlator lifecycle
+            _cts.Dispose();
+        }
+
+        /// <summary>
+        /// Async disposal: gracefully drains the client pipeline and disposes all
+        /// resources. Idempotent.
+        /// </summary>
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 1)
+                return;
+
+            _cts.Cancel();
+            _timeoutTimer.Dispose();
+            _sendTimer.Dispose();
+            _sessionTimer.Dispose();
+            await _client.DisposeAsync().ConfigureAwait(false); // DuneClient drains pipeline gracefully
             _cts.Dispose();
         }
 

@@ -44,6 +44,9 @@ namespace DemoServer
         int _stopped;
         int _peerCount;
 
+        /// <summary>Peer-to-username mapping maintained by the application, not the infrastructure.</summary>
+        private readonly Dictionary<Guid, string> _peerNames = new();
+
         // ── Metrics (thread-safe counters) ─────────────────────────────
 
         long _packetsReceived;
@@ -71,14 +74,23 @@ namespace DemoServer
         /// Creates a new demo server with infrastructure composition and optional encryption.
         /// </summary>
         /// <param name="encryptor">Optional encryptor (one instance shared across connections).</param>
-        public DemoServer(IPacketEncryptor? encryptor = null)
-            : base(BuildRegistry(), encryptor != null ? () => encryptor : null)
+        /// <param name="maxPeers">Maximum simultaneous connections. Defaults to int.MaxValue.</param>
+        public DemoServer(IPacketEncryptor? encryptor = null, int maxPeers = int.MaxValue)
+            : base(BuildRegistry(), encryptor != null ? () => encryptor : null, maxPeers)
         {
             _encryptor = encryptor;
 
             // Wire peer lifecycle via DunePeerManager events
             PeerManager.PeerConnected += OnPeerConnected;
             PeerManager.PeerDisconnected += OnPeerDisconnected;
+
+            // Wire session manager events
+            SessionManager.SessionCreated += OnSessionCreated;
+            SessionManager.SessionDestroyed += OnSessionManagerSessionDestroyed;
+            SessionManager.PeerMoved += OnPeerMoved;
+
+            // Wire default session events (created before we subscribed to SessionCreated)
+            WireSessionEvents(DefaultSession);
         }
 
         /// <summary>Builds the packet registry with all demo packet types.</summary>
@@ -124,11 +136,7 @@ namespace DemoServer
                 else if (packet is LoginRequest login)
                 {
                     Log("LOGIN: \"" + login.Username + "\" token=\"" + login.AuthToken + "\" from " + peerId);
-                    var managedPeer = PeerManager.GetPeer(peerId);
-                    if (managedPeer != null)
-                    {
-                        managedPeer.Metadata["Username"] = login.Username;
-                    }
+                    _peerNames[peerId] = login.Username;
                     var accepted = login.AuthToken != "invalid";
                     EnqueueResponse(peerId, new LoginResponse
                     {
@@ -136,6 +144,17 @@ namespace DemoServer
                         Message = accepted ? "Welcome, " + login.Username : "Auth failed",
                         CorrelationId = login.CorrelationId
                     });
+                    if (!accepted)
+                    {
+                        // Kick the peer for failed authentication
+                        // Small delay ensures the LoginResponse is sent before disconnecting
+                        _ = System.Threading.Tasks.Task.Run(() =>
+                        {
+                            System.Threading.Tasks.Task.Delay(50).Wait();
+                            Log("Auth failed for \"" + login.Username + "\" — disconnecting with AuthenticationFailed");
+                            DisconnectPeer(peerId, DisconnectReason.AuthenticationFailed);
+                        });
+                    }
                 }
                 else if (packet is SessionCommand cmd)
                 {
@@ -177,18 +196,30 @@ namespace DemoServer
         //  PEER LIFECYCLE (via DunePeerManager events)
         // ═══════════════════════════════════════════════════════════════
 
-        private new void OnPeerConnected(IManagedPeer managedPeer)
+        private void OnPeerConnected(IManagedPeer managedPeer)
         {
+            var transport = managedPeer.Peer.Connection.Transport;
+
             // Wire send metrics (base pipeline handles sending)
             Guid peerId = managedPeer.PeerId;
-            managedPeer.Peer.Connection.Transport.OnPacketSent += (t) =>
+            Action<ITransport> onPacketSent = _ =>
             {
                 Interlocked.Increment(ref _packetsSent);
             };
-            managedPeer.Peer.Connection.Transport.OnPacketSendFailed += (t, seg, error) =>
+            Action<ITransport, Segment, TransportError> onPacketSendFailed = (t, seg, error) =>
             {
                 Interlocked.Increment(ref _errors);
                 Log("Send failed [" + peerId + "]: " + error);
+            };
+
+            transport.OnPacketSent += onPacketSent;
+            transport.OnPacketSendFailed += onPacketSendFailed;
+
+            // Unwire on disconnect
+            managedPeer.Peer.Connection.OnDisconnected += () =>
+            {
+                transport.OnPacketSent -= onPacketSent;
+                transport.OnPacketSendFailed -= onPacketSendFailed;
             };
 
             Interlocked.Increment(ref _peerCount);
@@ -197,20 +228,38 @@ namespace DemoServer
 
         private void OnPeerDisconnected(IManagedPeer peer, DisconnectReason reason)
         {
-            Guid peerId = peer.PeerId;
+            var up = peer.Uptime.TotalSeconds;
+            _peerNames.Remove(peer.PeerId);
             Interlocked.Decrement(ref _peerCount);
-            Log("Peer disconnected [" + peerId + "] reason: " + reason + " (total: " + _peerCount + ")");
+            Log("Peer disconnected [" + peer.PeerId + "] reason: " + reason + " uptime: " + up.ToString("F1") + "s (total: " + _peerCount + ")");
+        }
 
-            // Remove from session (defensive: base already removed from peer manager)
-            try
-            {
-                SessionManager.RemovePeerFromSession(peerId);
-            }
-            catch
-            {
-                /* Defensive: session may have already been destroyed or peer may not
-                 * be in any session at this point. Ignore. */
-            }
+        // ═══════════════════════════════════════════════════════════════
+        //  SESSION EVENTS
+        // ═══════════════════════════════════════════════════════════════
+
+        private void OnSessionCreated(ISession session)
+        {
+            Log("SESSION CREATED: '" + session.Name + "'");
+            WireSessionEvents(session);
+        }
+
+        private void OnSessionManagerSessionDestroyed(ISession session)
+        {
+            Log("SESSION DESTROYED (manager): '" + session.Name + "'");
+        }
+
+        private void OnPeerMoved(IManagedPeer peer, ISession oldSession, ISession newSession)
+        {
+            Log("PEER MOVED: '" + GetPeerName(peer.PeerId) + "' from '" + oldSession.Name + "' to '" + newSession.Name + "'");
+        }
+
+        private void WireSessionEvents(ISession session)
+        {
+            session.StateChanged += state => Log("SESSION STATE: '" + session.Name + "' → " + state);
+            session.PeerJoined += p => Log("PEER JOINED: '" + GetPeerName(p.PeerId) + "' → '" + session.Name + "'");
+            session.PeerLeft += p => Log("PEER LEFT: '" + GetPeerName(p.PeerId) + "' ← '" + session.Name + "'");
+            session.SessionDestroyed += s => Log("SESSION DESTROYED (session): '" + s.Name + "'");
         }
 
         // ═══════════════════════════════════════════════════════════════
@@ -240,22 +289,17 @@ namespace DemoServer
             Log("Shutting down...");
             StopListening();
 
-            // Dispose remaining peers (PeerManager already removed them from its collection)
-            foreach (IManagedPeer peer in PeerManager.Peers)
-                peer.Peer.Dispose();
-
             Log("Server stopped. Received: " + PacketsReceived +
                 ", Sent: " + PacketsSent +
                 ", Processed: " + PacketsProcessed +
                 ", Errors: " + Errors);
         }
 
-        /// <summary>Looks up a peer's username from metadata, falling back to their GUID.</summary>
+        /// <summary>Looks up a peer's username from the application's own mapping, falling back to their GUID.</summary>
         string GetPeerName(Guid peerId)
         {
-            var managedPeer = PeerManager.GetPeer(peerId);
-            if (managedPeer != null && managedPeer.Metadata.TryGetValue("Username", out var name))
-                return name?.ToString() ?? peerId.ToString();
+            if (_peerNames.TryGetValue(peerId, out var name))
+                return name;
             return peerId.ToString();
         }
 
@@ -272,7 +316,7 @@ namespace DemoServer
                             return new PongResponse { Text = "Session '" + cmd.SessionName + "' already exists", CorrelationId = cmd.CorrelationId };
                         }
                         var newSession = SessionManager.Create(cmd.SessionName);
-                        ((DuneServer.DuneSession)newSession).Activate();
+                        newSession.Activate();
                         Log("Session created: " + cmd.SessionName);
                         return new PongResponse { Text = "Session '" + cmd.SessionName + "' created", CorrelationId = cmd.CorrelationId };
                     }
@@ -313,6 +357,39 @@ namespace DemoServer
                     }
                     return new PongResponse { Text = "Sessions: " + names, CorrelationId = cmd.CorrelationId };
 
+                case "kick":
+                    {
+                        // Kick the target peer (identified by username in TargetPeerName)
+                        string targetName = cmd.TargetPeerName;
+                        Guid? targetId = null;
+                        foreach (var kv in _peerNames)
+                        {
+                            if (kv.Value == targetName)
+                            {
+                                targetId = kv.Key;
+                                break;
+                            }
+                        }
+                        if (targetId == null)
+                            return new PongResponse { Text = "Peer \"" + targetName + "\" not found", CorrelationId = cmd.CorrelationId };
+                        Log("Kicking peer \"" + targetName + "\" (" + targetId + ")");
+                        DisconnectPeer(targetId.Value, DisconnectReason.Kick);
+                        return new PongResponse { Text = "Kicked \"" + targetName + "\"", CorrelationId = cmd.CorrelationId };
+                    }
+
+                case "move":
+                    {
+                        var current = SessionManager.GetSessionForPeer(peerId);
+                        var target = SessionManager.GetSessionByName(cmd.SessionName);
+                        if (target == null)
+                            return new PongResponse { Text = "Session '" + cmd.SessionName + "' not found", CorrelationId = cmd.CorrelationId };
+                        if (current == target)
+                            return new PongResponse { Text = "Already in '" + cmd.SessionName + "'", CorrelationId = cmd.CorrelationId };
+                        SessionManager.MovePeer(peerId, target.SessionId);
+                    }
+                    Log("Peer " + peerId + " moved to session: " + cmd.SessionName);
+                    return new PongResponse { Text = "Moved to '" + cmd.SessionName + "'", CorrelationId = cmd.CorrelationId };
+
                 default:
                     return new PongResponse { Text = "Unknown command: " + cmd.Command, CorrelationId = cmd.CorrelationId };
             }
@@ -323,10 +400,17 @@ namespace DemoServer
         // ═══════════════════════════════════════════════════════════════
 
         /// <summary>Signals the server to shut down gracefully. Idempotent.</summary>
-        public new void Stop()
+        public void Stop()
         {
             if (Interlocked.Exchange(ref _stopped, 1) == 1) return;
             base.Stop();
+        }
+
+        /// <summary>Signals the server to shut down, notifying all peers with ServerShutdown. Cannot be restarted after this.</summary>
+        public void StopWithReason()
+        {
+            if (Interlocked.Exchange(ref _stopped, 1) == 1) return;
+            base.Stop(DisconnectReason.ServerShutdown);
         }
 
         // ═══════════════════════════════════════════════════════════════

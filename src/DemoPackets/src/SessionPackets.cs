@@ -23,7 +23,7 @@ namespace DemoPackets
 
         public override void WriteFieldsToBuffer(System.Span<byte> buffer, out int bytesWritten)
         {
-            // First write CorrelationId (16 bytes)
+            // First write CorrelationId (4 bytes)
             if (!TryWriteCorrelationId(buffer, out int cidWritten))
             {
                 bytesWritten = 0;
@@ -39,12 +39,12 @@ namespace DemoPackets
 
         public override bool ReadFieldsFromBuffer(System.ReadOnlySpan<byte> buffer, int length)
         {
-            // First read CorrelationId (16 bytes)
-            if (!TryReadCorrelationId(buffer.Slice(0, Math.Min(16, length)), out Guid cid))
+            // First read CorrelationId (4 bytes)
+            if (!TryReadCorrelationId(buffer.Slice(0, Math.Min(4, length)), out int cid))
                 return false;
             CorrelationId = cid;
 
-            int offset = 16;
+            int offset = 4;
             if (length < offset)
                 return false;
 

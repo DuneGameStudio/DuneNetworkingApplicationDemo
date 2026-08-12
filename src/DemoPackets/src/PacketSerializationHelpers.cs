@@ -24,12 +24,12 @@ namespace DemoPackets
         /// <exception cref="ArgumentOutOfRangeException">Thrown when the UTF-8 encoding exceeds 255 bytes.</exception>
         public static int WriteString(Span<byte> dest, string value)
         {
-            var bytes = Encoding.UTF8.GetBytes(value);
-            if (bytes.Length > 0xFF) throw new ArgumentOutOfRangeException(nameof(value), "String exceeds 255 bytes");
-            if (bytes.Length + 1 > dest.Length) throw new ArgumentOutOfRangeException(nameof(dest), "Buffer too small for serialized string");
-            dest[0] = (byte)bytes.Length;
-            bytes.CopyTo(dest.Slice(1));
-            return bytes.Length + 1;
+            int byteCount = Encoding.UTF8.GetByteCount(value);
+            if (byteCount > 0xFF) throw new ArgumentOutOfRangeException(nameof(value), "String exceeds 255 bytes");
+            if (byteCount + 1 > dest.Length) throw new ArgumentOutOfRangeException(nameof(dest), "Buffer too small for serialized string");
+            dest[0] = (byte)byteCount;
+            Encoding.UTF8.GetBytes(value, dest.Slice(1));
+            return byteCount + 1;
         }
 
         /// <summary>

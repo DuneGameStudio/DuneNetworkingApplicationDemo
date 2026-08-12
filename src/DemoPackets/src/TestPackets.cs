@@ -1,5 +1,4 @@
 using System;
-using System.Text;
 using DuneApplication.RequestResponse;
 using DuneApplication.RequestResponse.Interfaces;
 
@@ -19,7 +18,7 @@ namespace DemoPackets
 
         public override void WriteFieldsToBuffer(Span<byte> buffer, out int bytesWritten)
         {
-            // First write CorrelationId (16 bytes)
+            // First write CorrelationId (4 bytes)
             if (!TryWriteCorrelationId(buffer, out int cidWritten))
             {
                 bytesWritten = 0;
@@ -27,30 +26,25 @@ namespace DemoPackets
             }
             int offset = cidWritten;
 
-            // Then write Text
-            var bytes = Encoding.UTF8.GetBytes(Text);
-            if (offset + bytes.Length > buffer.Length)
-            {
-                bytesWritten = 0;
-                return;
-            }
-            bytes.CopyTo(buffer.Slice(offset));
-            bytesWritten = offset + bytes.Length;
+            // Then write Text (length-prefixed, consistent with LoginRequest/SessionCommand)
+            bytesWritten = offset + PacketSerializationHelpers.WriteString(buffer.Slice(offset), Text);
         }
 
         public override bool ReadFieldsFromBuffer(ReadOnlySpan<byte> buffer, int length)
         {
-            // First read CorrelationId (16 bytes)
-            if (!TryReadCorrelationId(buffer.Slice(0, Math.Min(16, length)), out Guid cid))
+            // First read CorrelationId (4 bytes)
+            if (!TryReadCorrelationId(buffer.Slice(0, Math.Min(4, length)), out int cid))
                 return false;
             CorrelationId = cid;
 
-            int offset = 16;
+            int offset = 4;
             if (length < offset)
                 return false;
 
-            // Then read Text
-            Text = Encoding.UTF8.GetString(buffer.Slice(offset, length - offset));
+            // Then read Text (length-prefixed)
+            if (!PacketSerializationHelpers.ReadString(buffer.Slice(offset), length - offset, out string text, out _))
+                return false;
+            Text = text;
             return true;
         }
     }
@@ -59,8 +53,8 @@ namespace DemoPackets
     /// Simple pong response packet used for testing request/response correlation.
     /// </summary>
     /// <remarks>
-    /// Serializes a UTF-8 text field into the packet payload. Paired with <see cref="PingRequest"/>
-    /// via the <see cref="RequestCorrelator"/> in the demo test suite.
+    /// Serializes a UTF-8 text field into the packet payload using length-prefixed encoding.
+    /// Paired with <see cref="PingRequest"/> via the <see cref="RequestCorrelator"/> in the demo test suite.
     /// </remarks>
     public class PongResponse : CorrelatedPacketBase, ICorrelatedPacket
     {
@@ -69,7 +63,7 @@ namespace DemoPackets
 
         public override void WriteFieldsToBuffer(Span<byte> buffer, out int bytesWritten)
         {
-            // First write CorrelationId (16 bytes)
+            // First write CorrelationId (4 bytes)
             if (!TryWriteCorrelationId(buffer, out int cidWritten))
             {
                 bytesWritten = 0;
@@ -77,30 +71,25 @@ namespace DemoPackets
             }
             int offset = cidWritten;
 
-            // Then write Text
-            var bytes = Encoding.UTF8.GetBytes(Text);
-            if (offset + bytes.Length > buffer.Length)
-            {
-                bytesWritten = 0;
-                return;
-            }
-            bytes.CopyTo(buffer.Slice(offset));
-            bytesWritten = offset + bytes.Length;
+            // Then write Text (length-prefixed, consistent with LoginRequest/SessionCommand)
+            bytesWritten = offset + PacketSerializationHelpers.WriteString(buffer.Slice(offset), Text);
         }
 
         public override bool ReadFieldsFromBuffer(ReadOnlySpan<byte> buffer, int length)
         {
-            // First read CorrelationId (16 bytes)
-            if (!TryReadCorrelationId(buffer.Slice(0, Math.Min(16, length)), out Guid cid))
+            // First read CorrelationId (4 bytes)
+            if (!TryReadCorrelationId(buffer.Slice(0, Math.Min(4, length)), out int cid))
                 return false;
             CorrelationId = cid;
 
-            int offset = 16;
+            int offset = 4;
             if (length < offset)
                 return false;
 
-            // Then read Text
-            Text = Encoding.UTF8.GetString(buffer.Slice(offset, length - offset));
+            // Then read Text (length-prefixed)
+            if (!PacketSerializationHelpers.ReadString(buffer.Slice(offset), length - offset, out string text, out _))
+                return false;
+            Text = text;
             return true;
         }
     }

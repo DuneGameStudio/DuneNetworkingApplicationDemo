@@ -2,6 +2,18 @@ Microsoft Visual Studio Solution File, Format Version 12.00
 # Visual Studio Version 16
 VisualStudioVersion = 16.0.29613.70
 MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DuneTransport", "..\DuneNetworking\src\DuneTransport\DuneTransport.csproj", "{9E28ADA3-906F-4798-95CC-86D1A489F282}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DuneSession", "..\DuneNetworking\src\DuneSession\DuneSession.csproj", "{D20F209D-AD2D-4CBA-8E24-013AFE7258FC}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DunePresentation", "..\DuneNetworking\src\DunePresentation\DunePresentation.csproj", "{BFB737D2-9584-4BAC-94B1-D47AB704B8C3}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DuneApplication", "..\DuneNetworkingApplicationInfrastructure\src\DuneApplication\DuneApplication.csproj", "{DA490C33-723B-43B5-8CC3-A67340169AA3}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DuneClient", "..\DuneNetworkingApplicationInfrastructure\src\DuneClient\DuneClient.csproj", "{FB926CBE-47A9-4926-A2E7-335694951D80}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DuneServer", "..\DuneNetworkingApplicationInfrastructure\src\DuneServer\DuneServer.csproj", "{B912634F-9365-4719-8762-99049999AD0E}"
+EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DemoPackets", "src\DemoPackets\DemoPackets.csproj", "{61E9D321-6789-9F7A-EB8C-6F7A8B9C0D1E}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DemoServer", "src\DemoServer\DemoServer.csproj", "{71E9D321-7890-0A8B-FC9D-7A8B9C0D1E2F}"
@@ -16,6 +28,30 @@ Global
 		Release|Any CPU = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{9E28ADA3-906F-4798-95CC-86D1A489F282}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{9E28ADA3-906F-4798-95CC-86D1A489F282}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{9E28ADA3-906F-4798-95CC-86D1A489F282}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{9E28ADA3-906F-4798-95CC-86D1A489F282}.Release|Any CPU.Build.0 = Release|Any CPU
+		{D20F209D-AD2D-4CBA-8E24-013AFE7258FC}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{D20F209D-AD2D-4CBA-8E24-013AFE7258FC}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{D20F209D-AD2D-4CBA-8E24-013AFE7258FC}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{D20F209D-AD2D-4CBA-8E24-013AFE7258FC}.Release|Any CPU.Build.0 = Release|Any CPU
+		{BFB737D2-9584-4BAC-94B1-D47AB704B8C3}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{BFB737D2-9584-4BAC-94B1-D47AB704B8C3}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{BFB737D2-9584-4BAC-94B1-D47AB704B8C3}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{BFB737D2-9584-4BAC-94B1-D47AB704B8C3}.Release|Any CPU.Build.0 = Release|Any CPU
+		{DA490C33-723B-43B5-8CC3-A67340169AA3}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{DA490C33-723B-43B5-8CC3-A67340169AA3}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{DA490C33-723B-43B5-8CC3-A67340169AA3}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{DA490C33-723B-43B5-8CC3-A67340169AA3}.Release|Any CPU.Build.0 = Release|Any CPU
+		{FB926CBE-47A9-4926-A2E7-335694951D80}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{FB926CBE-47A9-4926-A2E7-335694951D80}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{FB926CBE-47A9-4926-A2E7-335694951D80}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{FB926CBE-47A9-4926-A2E7-335694951D80}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B912634F-9365-4719-8762-99049999AD0E}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B912634F-9365-4719-8762-99049999AD0E}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B912634F-9365-4719-8762-99049999AD0E}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B912634F-9365-4719-8762-99049999AD0E}.Release|Any CPU.Build.0 = Release|Any CPU
 		{61E9D321-6789-9F7A-EB8C-6F7A8B9C0D1E}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
 		{61E9D321-6789-9F7A-EB8C-6F7A8B9C0D1E}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{61E9D321-6789-9F7A-EB8C-6F7A8B9C0D1E}.Release|Any CPU.ActiveCfg = Release|Any CPU

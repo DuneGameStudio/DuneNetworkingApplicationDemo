@@ -6,7 +6,7 @@ using DemoServer;
 
 class Program
 {
-    static void Main(string[] args)
+    static async Task Main(string[] args)
     {
         Console.WriteLine("=== Dune Networking Demo Server ===");
 
@@ -17,11 +17,11 @@ class Program
                 useEncryption = true;
         }
 
-        var encryptor = useEncryption ? (IPacketEncryptor)new XorEncryptor(0xAB) : null;
+        var encryptor = useEncryption ? (IPacketEncryptor)new XorEncryptor(0xAB) : new PassThroughEncryptor();
         if (useEncryption)
             Console.WriteLine("Encryption: XOR (key 0xAB)");
         else
-            Console.WriteLine("Encryption: none");
+            Console.WriteLine("Encryption: none (PassThroughEncryptor)");
         Console.WriteLine();
 
         Console.WriteLine("Press Enter to shut down.\n");
@@ -35,14 +35,14 @@ class Program
 
         try
         {
-            serverTask.Wait(TimeSpan.FromSeconds(12));
+            await serverTask.WaitAsync(TimeSpan.FromSeconds(12));
         }
         catch
         {
             // Ignore timeout/cancellation
         }
 
-        server.Dispose();
+        await server.DisposeAsync();
         Console.WriteLine("\nServer shut down.");
     }
 }
