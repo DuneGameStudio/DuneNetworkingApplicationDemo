@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\DemoShared\DemoShared.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="web\index.html" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Dune Authoritative 2D Arena</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #0d1117; color: #e6edf3; font: 13px/1.4 ui-monospace, SFMono-Regular, monospace; }
+    canvas { display: block; width: 100%; height: 100%; cursor: crosshair; }
+    #hud {
+      position: fixed; top: 12px; left: 12px; padding: 10px 14px;
+      background: rgba(13, 17, 23, 0.82); border: 1px solid #30363d; border-radius: 8px;
+      pointer-events: none; min-width: 210px;
+    }
+    #hud .row { display: flex; justify-content: space-between; gap: 16px; }
+    #hud .val { color: #58a6ff; font-weight: 600; }
+    #controls {
+      position: fixed; bottom: 12px; left: 12px; padding: 6px 10px;
+      background: rgba(13, 17, 23, 0.72); border: 1px solid #30363d; border-radius: 6px;
+      color: #8b949e; pointer-events: none;
+    }
+    #dead {
+      position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+      background: rgba(180, 30, 30, 0.25); font-size: 28px; font-weight: 700; pointer-events: none;
+      text-shadow: 0 2px 10px #000;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <div id="hud">
+    <div class="row"><span>HP</span><span class="val" id="hp">-</span></div>
+    <div class="row"><span>AMMO</span><span class="val" id="ammo">-</span></div>
+    <div class="row"><span>K / D</span><span class="val" id="kd">-</span></div>
+    <div class="row"><span>ONLINE</span><span class="val" id="online">-</span></div>
+    <div class="row"><span>IN VIEW</span><span class="val" id="vis">-</span></div>
+    <div class="row"><span>POS</span><span class="val" id="pos">-</span></div>
+  </div>
+  <div id="controls">WASD Move &bull; Mouse Aim &bull; Click/Space Shoot &bull; R Reload</div>
+  <div id="dead">ELIMINATED &mdash; Respawning...</div>
+  <script>
+    const canvas = document.getElementById('c');
+    const ctx = canvas.getContext('2d');
+    const hudHp = document.getElementById('hp');
+    const hudAmmo = document.getElementById('ammo');
+    const hudKd = document.getElementById('kd');
+    const hudOnline = document.getElementById('online');
+    const hudVis = document.getElementById('vis');
+    const hudPos = document.getElementById('pos');
+    const deadBanner = document.getElementById('dead');
+
+    let initData = null;
+    let state = null;
+    let keys = new Set();
+    let mouseX = 0, mouseY = 0;
+    let mouseDown = false;
+    let wantReload = false;
+    let wantRespawn = false;
+
+    function resize() { canvas.width = window.innerWidth; canvas.height = window.innerHeight; }
+    window.addEventListener('resize', resize);
+    resize();
+
+    window.addEventListener('keydown', e => {
+      const k = e.key.toLowerCase();
+      keys.add(k);
+      if (k === 'r') wantReload = true;
+      if (k === ' ') wantRespawn = true;
+    });
+    window.addEventListener('keyup', e => keys.delete(e.key.toLowerCase()));
+    canvas.addEventListener('mousemove', e => { mouseX = e.clientX; mouseY = e.clientY; });
+    canvas.addEventListener('mousedown', e => { if (e.button === 0) mouseDown = true; });
+    window.addEventListener('mouseup', e => { if (e.button === 0) mouseDown = false; });
+
+    const ws = new WebSocket(`ws://${location.host}/ws`);
+    ws.onmessage = ev => {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'init') initData = msg;
+      else if (msg.type === 'state') state = msg;
+    };
+
+    setInterval(() => {
+      if (ws.readyState !== 1) return;
+      const mx = (keys.has('d') || keys.has('arrowright') ? 1 : 0) - (keys.has('a') || keys.has('arrowleft') ? 1 : 0);
+      const my = (keys.has('s') || keys.has('arrowdown') ? 1 : 0) - (keys.has('w') || keys.has('arrowup') ? 1 : 0);
+      const aim = Math.atan2(mouseY - canvas.height / 2, mouseX - canvas.width / 2);
+      const fire = mouseDown || keys.has(' ');
+      ws.send(JSON.stringify({ mx, my, aim, fire, reload: wantReload, respawn: wantRespawn }));
+      wantReload = false;
+      wantRespawn = false;
+    }, 33);
+
+    function drawPlayer(p, isMe) {
+      const alive = (p.flags & 1) !== 0;
+      const reloading = (p.flags & 2) !== 0;
+      const shielded = (p.flags & 8) !== 0;
+      if (!alive) return;
+
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      if (shielded) {
+        ctx.beginPath();
+        ctx.arc(0, 0, 24, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(88, 166, 255, 0.7)';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+      ctx.rotate(p.aim);
+      ctx.fillStyle = '#c9d1d9';
+      ctx.fillRect(6, -3.5, 19, 7);
+      ctx.beginPath();
+      ctx.arc(0, 0, 18, 0, Math.PI * 2);
+      ctx.fillStyle = p.hit ? '#ffffff' : (isMe ? '#2f81f7' : '#f85149');
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = isMe ? '#79c0ff' : '#ffaba8';
+      ctx.stroke();
+      ctx.restore();
+
+      if (!isMe || reloading || p.hp < (initData?.maxHp ?? 100)) {
+        const bw = 36, bh = 5;
+        const pct = Math.max(0, p.hp / (initData?.maxHp ?? 100));
+        ctx.fillStyle = '#21262d';
+        ctx.fillRect(p.x - bw / 2, p.y - 30, bw, bh);
+        ctx.fillStyle = isMe ? '#3fb950' : '#f85149';
+        ctx.fillRect(p.x - bw / 2, p.y - 30, bw * pct, bh);
+      }
+
+      if (reloading) {
+        ctx.fillStyle = '#e3b341';
+        ctx.font = '11px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('RELOAD', p.x, p.y + 32);
+      } else if (!isMe && p.name) {
+        ctx.fillStyle = '#8b949e';
+        ctx.font = '11px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(p.name, p.x, p.y + 32);
+      }
+    }
+
+    function render() {
+      requestAnimationFrame(render);
+      ctx.fillStyle = '#0d1117';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      if (!initData || !state) {
+        ctx.fillStyle = '#8b949e';
+        ctx.font = '16px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('Waiting for authoritative server snapshot...', canvas.width / 2, canvas.height / 2);
+        return;
+      }
+
+      const me = state.me;
+      const hw = canvas.width / 2, hh = canvas.height / 2;
+
+      ctx.save();
+      ctx.translate(hw - me.x, hh - me.y);
+
+      // Subtle tactical grid
+      const ts = initData.tileSize;
+      const minX = Math.floor((me.x - hw) / ts) * ts;
+      const maxX = me.x + hw + ts;
+      const minY = Math.floor((me.y - hh) / ts) * ts;
+      const maxY = me.y + hh + ts;
+      ctx.strokeStyle = '#161b22';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let x = minX; x <= maxX; x += ts) { ctx.moveTo(x, minY); ctx.lineTo(x, maxY); }
+      for (let y = minY; y <= maxY; y += ts) { ctx.moveTo(minX, y); ctx.lineTo(maxX, y); }
+      ctx.stroke();
+
+      // AOI circle indicator
+      ctx.beginPath();
+      ctx.arc(me.x, me.y, initData.aoiRadius, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(88, 166, 255, 0.14)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // Visible walls (culled to viewport)
+      ctx.fillStyle = '#2d333b';
+      ctx.strokeStyle = '#444c56';
+      ctx.lineWidth = 1;
+      for (const w of initData.walls) {
+        const wx = w[0] * ts, wy = w[1] * ts, ww = w[2] * ts, wh = w[3] * ts;
+        if (wx + ww < minX || wx > maxX || wy + wh < minY || wy > maxY) continue;
+        ctx.fillRect(wx, wy, ww, wh);
+        ctx.strokeRect(wx, wy, ww, wh);
+      }
+
+      // Server-validated shot tracers
+      for (const t of state.tracers) {
+        ctx.beginPath();
+        ctx.moveTo(t[0], t[1]);
+        ctx.lineTo(t[2], t[3]);
+        ctx.strokeStyle = t[4] === 2 ? '#ff7b72' : '#f2cc60';
+        ctx.lineWidth = t[4] === 2 ? 3 : 2;
+        ctx.stroke();
+      }
+
+      for (const o of state.objs) drawPlayer(o, false);
+      drawPlayer(me, true);
+      ctx.restore();
+
+      // Compact minimap (bottom-right)
+      const ms = 148, mx0 = canvas.width - ms - 12, my0 = canvas.height - ms - 12;
+      const scale = ms / initData.worldSize;
+      ctx.fillStyle = 'rgba(13, 17, 23, 0.85)';
+      ctx.fillRect(mx0, my0, ms, ms);
+      ctx.strokeStyle = '#30363d';
+      ctx.strokeRect(mx0, my0, ms, ms);
+      ctx.fillStyle = '#f85149';
+      for (const o of state.objs) ctx.fillRect(mx0 + o.x * scale - 1.5, my0 + o.y * scale - 1.5, 3, 3);
+      ctx.fillStyle = '#58a6ff';
+      ctx.fillRect(mx0 + me.x * scale - 2.5, my0 + me.y * scale - 2.5, 5, 5);
+
+      const alive = (me.flags & 1) !== 0;
+      const reloading = (me.flags & 2) !== 0;
+      deadBanner.style.display = alive ? 'none' : 'flex';
+      hudHp.textContent = `${me.hp} / ${initData.maxHp}`;
+      hudAmmo.textContent = reloading ? 'RELOADING...' : `${me.ammo} / ${initData.maxAmmo}`;
+      hudKd.textContent = `${me.kills} / ${me.deaths}`;
+      hudOnline.textContent = `${me.online}`;
+      hudVis.textContent = `${me.visible}`;
+      hudPos.textContent = `${Math.round(me.x)}, ${Math.round(me.y)}`;
+    }
+    requestAnimationFrame(render);
+  </script>
+</body>
+</html>

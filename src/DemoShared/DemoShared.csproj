@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\DuneNetworkingApplicationInfrastructure\src\DuneNetworkingInfrastructure\DuneNetworkingInfrastructure.csproj" />
+  </ItemGroup>
+</Project>
