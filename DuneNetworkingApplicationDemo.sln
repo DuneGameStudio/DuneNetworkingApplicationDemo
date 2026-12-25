@@ -3,8 +3,6 @@ Microsoft Visual Studio Solution File, Format Version 12.00
 # Visual Studio Version 17
 VisualStudioVersion = 17.0.31903.59
 MinimumVisualStudioVersion = 10.0.40219.1
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DuneNetworking", "..\DuneNetworking\src\DuneNetworking\DuneNetworking.csproj", "{38730194-2190-4CDA-BAD6-98F16DDB2DFE}"
-EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DuneNetworkingInfrastructure", "..\DuneNetworkingApplicationInfrastructure\src\DuneNetworkingInfrastructure\DuneNetworkingInfrastructure.csproj", "{8200F7BD-F373-4B1D-AA39-026A5B4B583C}"
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{827E0CD3-B72D-47B6-A68D-7590B98EB39B}"
@@ -21,6 +19,8 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{0AB3BF05
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DemoTests", "tests\DemoTests\DemoTests.csproj", "{9BA31387-9952-4FE8-9B53-C261DC8E9458}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DuneNetworkingUDP", "..\DuneNetworkingUDP\src\DuneNetworkingUDP\DuneNetworkingUDP.csproj", "{87FA7E1B-512F-498F-820E-713AC642D3C4}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -31,18 +31,6 @@ Global
 		Release|x86 = Release|x86
 	EndGlobalSection
 	GlobalSection(ProjectConfigurationPlatforms) = postSolution
-		{38730194-2190-4CDA-BAD6-98F16DDB2DFE}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
-		{38730194-2190-4CDA-BAD6-98F16DDB2DFE}.Debug|Any CPU.Build.0 = Debug|Any CPU
-		{38730194-2190-4CDA-BAD6-98F16DDB2DFE}.Debug|x64.ActiveCfg = Debug|Any CPU
-		{38730194-2190-4CDA-BAD6-98F16DDB2DFE}.Debug|x64.Build.0 = Debug|Any CPU
-		{38730194-2190-4CDA-BAD6-98F16DDB2DFE}.Debug|x86.ActiveCfg = Debug|Any CPU
-		{38730194-2190-4CDA-BAD6-98F16DDB2DFE}.Debug|x86.Build.0 = Debug|Any CPU
-		{38730194-2190-4CDA-BAD6-98F16DDB2DFE}.Release|Any CPU.ActiveCfg = Release|Any CPU
-		{38730194-2190-4CDA-BAD6-98F16DDB2DFE}.Release|Any CPU.Build.0 = Release|Any CPU
-		{38730194-2190-4CDA-BAD6-98F16DDB2DFE}.Release|x64.ActiveCfg = Release|Any CPU
-		{38730194-2190-4CDA-BAD6-98F16DDB2DFE}.Release|x64.Build.0 = Release|Any CPU
-		{38730194-2190-4CDA-BAD6-98F16DDB2DFE}.Release|x86.ActiveCfg = Release|Any CPU
-		{38730194-2190-4CDA-BAD6-98F16DDB2DFE}.Release|x86.Build.0 = Release|Any CPU
 		{8200F7BD-F373-4B1D-AA39-026A5B4B583C}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
 		{8200F7BD-F373-4B1D-AA39-026A5B4B583C}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{8200F7BD-F373-4B1D-AA39-026A5B4B583C}.Debug|x64.ActiveCfg = Debug|Any CPU
@@ -115,6 +103,18 @@ Global
 		{9BA31387-9952-4FE8-9B53-C261DC8E9458}.Release|x64.Build.0 = Release|Any CPU
 		{9BA31387-9952-4FE8-9B53-C261DC8E9458}.Release|x86.ActiveCfg = Release|Any CPU
 		{9BA31387-9952-4FE8-9B53-C261DC8E9458}.Release|x86.Build.0 = Release|Any CPU
+		{87FA7E1B-512F-498F-820E-713AC642D3C4}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{87FA7E1B-512F-498F-820E-713AC642D3C4}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{87FA7E1B-512F-498F-820E-713AC642D3C4}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{87FA7E1B-512F-498F-820E-713AC642D3C4}.Debug|x64.Build.0 = Debug|Any CPU
+		{87FA7E1B-512F-498F-820E-713AC642D3C4}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{87FA7E1B-512F-498F-820E-713AC642D3C4}.Debug|x86.Build.0 = Debug|Any CPU
+		{87FA7E1B-512F-498F-820E-713AC642D3C4}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{87FA7E1B-512F-498F-820E-713AC642D3C4}.Release|Any CPU.Build.0 = Release|Any CPU
+		{87FA7E1B-512F-498F-820E-713AC642D3C4}.Release|x64.ActiveCfg = Release|Any CPU
+		{87FA7E1B-512F-498F-820E-713AC642D3C4}.Release|x64.Build.0 = Release|Any CPU
+		{87FA7E1B-512F-498F-820E-713AC642D3C4}.Release|x86.ActiveCfg = Release|Any CPU
+		{87FA7E1B-512F-498F-820E-713AC642D3C4}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

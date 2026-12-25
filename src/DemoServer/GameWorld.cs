@@ -1,5 +1,5 @@
 using DemoShared;
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure.Packets;
 using DuneNetworkingInfrastructure.Peers;
 
@@ -190,14 +190,20 @@ public sealed class GameWorld
             return;
         }
 
-        // Ignore out-of-order / replayed old intent packets.
-        if (intent.Seq != 0 && unchecked((int)(intent.Seq - player.LastInputSeq)) < 0)
+        // Ignore exact duplicates and out-of-order / replayed old intent packets.
+        if (intent.Seq != 0 &&
+            player.HasInputSeq &&
+            unchecked((int)(intent.Seq - player.LastInputSeq)) <= 0)
         {
             return;
         }
 
         // Never trust client ranges: clamp strictly to unit intent [-1, 1].
-        player.LastInputSeq = intent.Seq;
+        if (intent.Seq != 0)
+        {
+            player.HasInputSeq = true;
+            player.LastInputSeq = intent.Seq;
+        }
         player.MoveX = Math.Clamp(intent.MoveX, (sbyte)-1, (sbyte)1);
         player.MoveY = Math.Clamp(intent.MoveY, (sbyte)-1, (sbyte)1);
         player.AimAngleQ = intent.AimAngleQ;
@@ -710,6 +716,7 @@ public sealed class GameWorld
         public sbyte MoveX { get; internal set; }
         public sbyte MoveY { get; internal set; }
         public uint LastInputSeq { get; internal set; }
+        public bool HasInputSeq { get; internal set; }
         public byte Hp { get; internal set; }
         public byte Ammo { get; internal set; }
         public int Kills { get; internal set; }

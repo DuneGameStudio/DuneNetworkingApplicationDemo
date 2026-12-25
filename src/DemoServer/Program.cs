@@ -2,7 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using DemoServer;
 using DemoShared;
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure;
 using DuneNetworkingInfrastructure.Dispatch;
 
@@ -24,26 +24,30 @@ await using var server = new DuneServer<GameWorld>(
     dispatcher,
     new DuneServerOptions<GameWorld>
     {
-        BindEndPoint = new IPEndPoint(IPAddress.Any, port),
-        Transport = new NetworkHostOptions
+        BindEndPoint = new IPEndPoint(IPAddress.IPv6Any, port),
+        Transport = new UdpNetworkHostOptions
         {
             MaxConnections = maxConnections,
-            PreAllocatedConnections = Math.Min(256, maxConnections),
-            ReceiveBufferBytes = 16_384,
-            SendBufferBytes = 32_768,
-            MaxPayloadLength = 4_096,
-            MaxInFlightReceiveSlabs = 4,
+            MaxDatagramBytes = UdpNetworkHostOptions.DefaultDatagramBytes,
+            RequireHandshakeCookie = true,
+            AllowAddressMigration = true,
             ReaperInterval = TimeSpan.FromMilliseconds(500),
-            PartialFrameTimeout = TimeSpan.FromSeconds(10),
+            IdleTimeout = TimeSpan.FromSeconds(15),
+            HeartbeatInterval = TimeSpan.FromSeconds(3),
         },
-        Listener = new ListenerOptions { Backlog = 2_048 },
+        Listener = new UdpListenerOptions
+        {
+            ReusePortSockets = Math.Clamp(Environment.ProcessorCount, 1, 4),
+            DualMode = true,
+        },
+        DefaultDeliveryMode = UdpDeliveryMode.UnreliableSequenced,
         MaxConsecutiveSendDrops = 20,
         OnPeerDisconnected = (peer, _) => peer.App.OnPeerDisconnected(peer),
         OnPacketDropped = _ => Interlocked.Increment(ref packetDrops),
     });
 
 server.Start();
-Console.WriteLine($"Dune DemoServer listening on {server.BoundEndPoint} | Map {map.WorldSize}x{map.WorldSize} ({map.TilesPerSide}x{map.TilesPerSide} tiles, seed {map.Seed}) | {tickRateHz} Hz | MaxConnections {maxConnections}");
+Console.WriteLine($"Dune UDP DemoServer listening on {server.BoundEndPoint} | Map {map.WorldSize}x{map.WorldSize} ({map.TilesPerSide}x{map.TilesPerSide} tiles, seed {map.Seed}) | {tickRateHz} Hz | MaxConnections {maxConnections}");
 
 using var cts = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) =>
@@ -107,7 +111,7 @@ while (!cts.IsCancellationRequested)
     }
 }
 
-Console.WriteLine("Shutting down DemoServer...");
+Console.WriteLine("Shutting down UDP DemoServer...");
 await server.StopAsync();
 
 static int GetIntArg(string[] args, string name, int fallback)

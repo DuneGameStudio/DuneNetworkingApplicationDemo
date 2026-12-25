@@ -2,7 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using DemoServer;
 using DemoShared;
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure;
 using DuneNetworkingInfrastructure.Correlation;
 using DuneNetworkingInfrastructure.Dispatch;
@@ -66,16 +66,13 @@ public sealed class AuthoritativeGameTests
             }
         }
 
-        // Perimeter walls always solid.
         Assert.True(mapA.IsSolidTile(0, 0));
         Assert.True(mapA.IsSolidTile(63, 32));
 
-        // Ray fired straight into the north perimeter wall must report a wall hit.
         bool hit = mapA.RaycastWall(x0: 128f, y0: 160f, dirX: 0f, dirY: -1f, maxDist: 500f, out float hitDist);
         Assert.True(hit);
         Assert.InRange(hitDist, 95f, 97f);
 
-        // Moving straight against the west perimeter wall clamps safely outside the wall.
         (float rx, float ry) = mapA.MoveWithSliding(x: 90f, y: 160f, dx: -500f, dy: 0f, radius: GameConstants.PlayerRadius);
         Assert.True(rx >= GameConstants.DefaultTileSize + GameConstants.PlayerRadius - 0.01f);
         Assert.Equal(160f, ry);
@@ -95,7 +92,7 @@ public sealed class AuthoritativeGameTests
             new DuneServerOptions<GameWorld>
             {
                 BindEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
-                Transport = new NetworkHostOptions { MaxConnections = 16 },
+                Transport = new UdpNetworkHostOptions { MaxConnections = 16 },
                 OnPeerDisconnected = (peer, _) => peer.App.OnPeerDisconnected(peer),
             });
         server.Start();
@@ -121,8 +118,8 @@ public sealed class AuthoritativeGameTests
         Assert.True((await clientA.ConnectAsync(TestContext.Current.CancellationToken)).IsSuccess);
         Assert.True((await clientB.ConnectAsync(TestContext.Current.CancellationToken)).IsSuccess);
 
-        ValueTask<CorrelationResult<JoinResponse>> jA = clientA.SendRequestAsync<JoinRequest, JoinResponse>(new JoinRequest { Name = "Alice" }, TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
-        ValueTask<CorrelationResult<JoinResponse>> jB = clientB.SendRequestAsync<JoinRequest, JoinResponse>(new JoinRequest { Name = "Bob" }, TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        ValueTask<CorrelationResult<JoinResponse>> jA = clientA.SendRequestAsync<JoinRequest, JoinResponse>(new JoinRequest { Name = "Alice" }, TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken);
+        ValueTask<CorrelationResult<JoinResponse>> jB = clientB.SendRequestAsync<JoinRequest, JoinResponse>(new JoinRequest { Name = "Bob" }, TimeSpan.FromSeconds(5), cancellationToken: TestContext.Current.CancellationToken);
 
         while (!jA.IsCompleted || !jB.IsCompleted)
         {
@@ -135,28 +132,24 @@ public sealed class AuthoritativeGameTests
 
         Assert.True(world.TryGetPlayer(idA, out GameWorld.PlayerEntity? pA));
         Assert.True(world.TryGetPlayer(idB, out GameWorld.PlayerEntity? pB));
-
         Assert.NotNull(pA);
         Assert.NotNull(pB);
-        // Place Alice & Bob face-to-face in an open corridor and clear spawn protection for deterministic combat test.
+
         float openX = 128f;
         float openY = 128f;
         world.PlacePlayerForTest(pA, openX, openY);
         world.PlacePlayerForTest(pB, openX + 180f, openY);
 
-        // Hack attempt: send MoveX = +127 (speedhack attempt) -> server MUST clamp to +1!
         clientA.Send(new ActionIntentPacket { Seq = 1, MoveX = 127, MoveY = 0, AimAngleQ = 0, Flags = ActionFlags.Fire });
         await Task.Delay(15, TestContext.Current.CancellationToken);
         serverPump.Pump();
         world.Step(0.05);
 
-        // Max movement in 0.05s at 240 u/s is 12 units (NOT 127 * 12!).
         Assert.InRange(pA.X, openX + 11.5f, openX + 12.5f);
         Assert.Equal(1, world.TotalValidShots);
         Assert.Equal(1, world.TotalHits);
         Assert.Equal((byte)(GameConstants.MaxHp - GameConstants.ShotDamage), pB.Hp);
 
-        // Spamming fire immediately (before 200ms cooldown) MUST be rejected by server!
         clientA.Send(new ActionIntentPacket { Seq = 2, MoveX = 0, MoveY = 0, AimAngleQ = 0, Flags = ActionFlags.Fire });
         await Task.Delay(15, TestContext.Current.CancellationToken);
         serverPump.Pump();
@@ -164,7 +157,6 @@ public sealed class AuthoritativeGameTests
         Assert.Equal(1, world.TotalValidShots);
         Assert.Equal(1, world.TotalRejectedShots);
 
-        // Fire 3 more valid shots spaced past cooldown -> Bob dies (100 -> 75 -> 50 -> 25 -> 0).
         for (int s = 3; s <= 5; s++)
         {
             world.Step(0.25);
@@ -179,24 +171,22 @@ public sealed class AuthoritativeGameTests
         Assert.Equal(1, pB.Deaths);
         Assert.Equal(1, world.TotalKills);
 
-        // Advance past respawn delay -> Bob respawns alive with full HP and ammo.
         world.Step(GameConstants.RespawnDelaySeconds + 0.1);
         Assert.True(pB.Alive);
         Assert.Equal(GameConstants.MaxHp, pB.Hp);
         Assert.Equal(GameConstants.MaxAmmo, pB.Ammo);
 
-        // Wait briefly for client directives to arrive on dispatcher threads.
         await Task.Delay(30, TestContext.Current.CancellationToken);
         Assert.False(appA.Shots.IsEmpty);
         Assert.Contains(appB.Damages, d => d.ObjectId == idB && d.Killed);
 
         await clientA.DisconnectAsync();
         await clientB.DisconnectAsync();
-        await server.StopAsync(TestContext.Current.CancellationToken);
+        await server.StopAsync();
     }
 
     [Fact]
-    public async Task MassiveMap_1000ConcurrentTcpPlayers_JoinMoveShootWithZeroDropsOrDeadlocks()
+    public async Task MassiveMap_1000ConcurrentUdpPlayers_JoinMoveShootWithZeroDropsOrDeadlocks()
     {
         const int PlayerCount = 1_000;
 
@@ -212,17 +202,13 @@ public sealed class AuthoritativeGameTests
             new DuneServerOptions<GameWorld>
             {
                 BindEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
-                Transport = new NetworkHostOptions
+                Transport = new UdpNetworkHostOptions
                 {
                     MaxConnections = 1_500,
-                    PreAllocatedConnections = 256,
-                    ReceiveBufferBytes = 16_384,
-                    SendBufferBytes = 32_768,
-                    MaxPayloadLength = 4_096,
-                    MaxInFlightReceiveSlabs = 4,
+                    MaxDatagramBytes = UdpNetworkHostOptions.DefaultDatagramBytes,
                     ReaperInterval = TimeSpan.Zero,
                 },
-                Listener = new ListenerOptions { Backlog = 2_048 },
+                Listener = new UdpListenerOptions { ReusePortSockets = 4 },
                 CorrelationSweepInterval = TimeSpan.Zero,
                 OnPeerDisconnected = (peer, _) => peer.App.OnPeerDisconnected(peer),
                 OnPacketDropped = _ => Interlocked.Increment(ref serverDrops),
@@ -262,27 +248,23 @@ public sealed class AuthoritativeGameTests
                     {
                         RemoteEndPoint = server.BoundEndPoint!,
                         ConnectTimeout = TimeSpan.FromSeconds(10),
-                        Transport = new NetworkHostOptions
+                        Transport = new UdpNetworkHostOptions
                         {
                             MaxConnections = 1,
-                            PreAllocatedConnections = 1,
-                            ReceiveBufferBytes = 8_192,
-                            SendBufferBytes = 8_192,
-                            MaxPayloadLength = 4_096,
-                            MaxInFlightReceiveSlabs = 2,
+                            MaxDatagramBytes = UdpNetworkHostOptions.DefaultDatagramBytes,
                             ReaperInterval = TimeSpan.Zero,
                         },
                         CorrelationSweepInterval = TimeSpan.Zero,
                         Reconnect = new ReconnectPolicy { Enabled = false },
                     });
 
-                    ConnectResult res = await c.ConnectAsync(TestContext.Current.CancellationToken);
+                    UdpConnectResult res = await c.ConnectAsync(TestContext.Current.CancellationToken);
                     Assert.True(res.IsSuccess, $"Bot {idx} connect failed: {res.SocketError}");
 
                     CorrelationResult<JoinResponse> join = await c.SendRequestAsync<JoinRequest, JoinResponse>(
                         new JoinRequest { Name = $"B{idx}" },
                         TimeSpan.FromSeconds(10),
-                        TestContext.Current.CancellationToken);
+                        cancellationToken: TestContext.Current.CancellationToken);
                     Assert.True(join.IsSuccess && join.Response.Accepted, $"Bot {idx} join failed: {join.Failure}");
                     clients[idx] = c;
                 }
@@ -296,7 +278,6 @@ public sealed class AuthoritativeGameTests
         await Task.WhenAll(connectTasks);
         Assert.Equal(PlayerCount, world.PlayerCount);
 
-        // Have all 1,000 players send move + fire intents over 5 ticks.
         for (int tick = 1; tick <= 5; tick++)
         {
             for (int i = 0; i < PlayerCount; i++)
@@ -319,12 +300,13 @@ public sealed class AuthoritativeGameTests
             await c.DisposeAsync();
         });
 
-        await Task.Delay(100, TestContext.Current.CancellationToken);
+        await Task.Delay(150, TestContext.Current.CancellationToken);
         serverPump.Pump();
 
         await pumpStop.CancelAsync();
         await serverLoop;
-        await server.StopAsync(TestContext.Current.CancellationToken);
+        await server.StopAsync();
+        serverPump.Pump(); // Drain any HostShutdown disconnect items enqueued during StopAsync.
 
         Assert.Equal(0, world.PlayerCount);
         Assert.Equal(0, server.ActivePeerCount);

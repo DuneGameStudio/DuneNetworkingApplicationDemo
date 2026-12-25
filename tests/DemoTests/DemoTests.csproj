@@ -13,6 +13,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\DemoClient\DemoClient.csproj" />
     <ProjectReference Include="..\..\src\DemoServer\DemoServer.csproj" />
     <ProjectReference Include="..\..\src\DemoShared\DemoShared.csproj" />
   </ItemGroup>

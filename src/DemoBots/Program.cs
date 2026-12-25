@@ -1,7 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using DemoShared;
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure;
 using DuneNetworkingInfrastructure.Correlation;
 using DuneNetworkingInfrastructure.Dispatch;
@@ -14,7 +14,18 @@ int botCount = GetIntArg(args, "--bots", 1_000);
 int durationSeconds = GetIntArg(args, "--duration", 10);
 int inputHz = Math.Clamp(GetIntArg(args, "--input-hz", 10), 1, 30);
 
-IPAddress ip = IPAddress.TryParse(host, out IPAddress? parsed) ? parsed : (await Dns.GetHostAddressesAsync(host))[0];
+IPAddress ip;
+if (!IPAddress.TryParse(host, out IPAddress? parsed))
+{
+    IPAddress[] resolved = await Dns.GetHostAddressesAsync(host);
+    ip = Array.Find(resolved, static a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+        ?? resolved[0];
+}
+else
+{
+    ip = parsed;
+}
+
 var endpoint = new IPEndPoint(ip, port);
 
 // Single shared dispatcher across ALL bots (avoids spawning thousands of threads).
@@ -41,7 +52,7 @@ var counters = new SwarmCounters();
 var clients = new List<DuneClient<BotState>>(botCount);
 var states = new List<BotState>(botCount);
 
-Console.WriteLine($"Spawning {botCount} real DuneClient TCP bots against {endpoint} for {durationSeconds}s...");
+Console.WriteLine($"Spawning {botCount} real DuneClient UDP bots against {endpoint} for {durationSeconds}s...");
 var connectSw = Stopwatch.StartNew();
 
 var connectGate = new SemaphoreSlim(64);
@@ -65,21 +76,17 @@ for (int i = 0; i < botCount; i++)
                 {
                     RemoteEndPoint = endpoint,
                     ConnectTimeout = TimeSpan.FromSeconds(10),
-                    Transport = new NetworkHostOptions
+                    Transport = new UdpNetworkHostOptions
                     {
                         MaxConnections = 1,
-                        PreAllocatedConnections = 1,
-                        ReceiveBufferBytes = 16_384,
-                        SendBufferBytes = 8_192,
-                        MaxPayloadLength = 4_096,
-                        MaxInFlightReceiveSlabs = 2,
+                        MaxDatagramBytes = UdpNetworkHostOptions.DefaultDatagramBytes,
                         ReaperInterval = TimeSpan.Zero,
                     },
                     CorrelationSweepInterval = TimeSpan.Zero,
                     Reconnect = new ReconnectPolicy { Enabled = false },
                 });
 
-            ConnectResult res = await client.ConnectAsync();
+            UdpConnectResult res = await client.ConnectAsync();
             if (!res.IsSuccess)
             {
                 await client.DisposeAsync();
@@ -136,7 +143,7 @@ while (Stopwatch.GetTimestamp() < endTicks)
         }
 
         ActionIntentPacket intent = states[i].NextIntent();
-        if (c.Send(in intent) == SendStatus.Queued)
+        if (c.Send(in intent) == UdpSendStatus.Sent)
         {
             intentsSent++;
         }
