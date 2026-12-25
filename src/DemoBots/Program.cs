@@ -55,7 +55,7 @@ var states = new List<BotState>(botCount);
 Console.WriteLine($"Spawning {botCount} real DuneClient UDP bots against {endpoint} for {durationSeconds}s...");
 var connectSw = Stopwatch.StartNew();
 
-var connectGate = new SemaphoreSlim(64);
+using var connectGate = new SemaphoreSlim(64);
 var connectLock = new Lock();
 var connectTasks = new Task[botCount];
 
@@ -94,9 +94,11 @@ for (int i = 0; i < botCount; i++)
                 return;
             }
 
+            using var joinCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             CorrelationResult<JoinResponse> join = await client.SendRequestAsync<JoinRequest, JoinResponse>(
                 new JoinRequest { Name = $"Bot{id}" },
-                TimeSpan.FromSeconds(10));
+                TimeSpan.FromSeconds(10),
+                cancellationToken: joinCts.Token);
 
             if (!join.IsSuccess || !join.Response.Accepted)
             {

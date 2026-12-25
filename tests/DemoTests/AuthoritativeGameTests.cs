@@ -182,7 +182,7 @@ public sealed class AuthoritativeGameTests
 
         await clientA.DisconnectAsync();
         await clientB.DisconnectAsync();
-        await server.StopAsync();
+        await server.StopAsync(TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -305,7 +305,7 @@ public sealed class AuthoritativeGameTests
 
         await pumpStop.CancelAsync();
         await serverLoop;
-        await server.StopAsync();
+        await server.StopAsync(TestContext.Current.CancellationToken);
         serverPump.Pump(); // Drain any HostShutdown disconnect items enqueued during StopAsync.
 
         Assert.Equal(0, world.PlayerCount);

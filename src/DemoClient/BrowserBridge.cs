@@ -8,7 +8,7 @@ namespace DemoClient;
 
 /// <summary>
 /// Tiny zero-dependency localhost HTTP + WebSocket bridge connecting the real <c>DuneClient</c>
-/// TCP connection to the lightweight HTML5 Canvas viewer in <c>web/index.html</c>.
+/// UDP connection to the lightweight HTML5 Canvas viewer in <c>web/index.html</c>.
 /// </summary>
 public sealed class BrowserBridge : IAsyncDisposable
 {
@@ -18,6 +18,7 @@ public sealed class BrowserBridge : IAsyncDisposable
     private readonly CancellationTokenSource _cts = new();
     private Task? _acceptTask;
     private WebSocket? _activeSocket;
+    private WorldMap? _cachedInitMap;
     private byte[]? _cachedInitPayload;
     private readonly Lock _socketLock = new();
 
@@ -57,6 +58,9 @@ public sealed class BrowserBridge : IAsyncDisposable
             await ws.SendAsync(payload, WebSocketMessageType.Text, endOfMessage: true, _cts.Token).ConfigureAwait(false);
         }
         catch (WebSocketException)
+        {
+        }
+        catch (ObjectDisposedException)
         {
         }
         catch (OperationCanceledException)
@@ -111,10 +115,17 @@ public sealed class BrowserBridge : IAsyncDisposable
             }
             else
             {
-                ctx.Response.ContentType = "text/html; charset=utf-8";
-                ctx.Response.ContentLength64 = _htmlBytes.Length;
-                await ctx.Response.OutputStream.WriteAsync(_htmlBytes, _cts.Token).ConfigureAwait(false);
-                ctx.Response.OutputStream.Close();
+                try
+                {
+                    ctx.Response.ContentType = "text/html; charset=utf-8";
+                    ctx.Response.ContentLength64 = _htmlBytes.Length;
+                    await ctx.Response.OutputStream.WriteAsync(_htmlBytes, _cts.Token).ConfigureAwait(false);
+                    ctx.Response.OutputStream.Close();
+                }
+                catch (HttpListenerException) { }
+                catch (IOException) { }
+                catch (OperationCanceledException) { return; }
+                catch (ObjectDisposedException) { return; }
             }
         }
     }
@@ -132,10 +143,22 @@ public sealed class BrowserBridge : IAsyncDisposable
 
         try
         {
-            if (_state.Map is not null)
+            WorldMap? currentMap = _state.Map;
+            if (currentMap is not null)
             {
-                _cachedInitPayload ??= BuildInitJson(_state);
-                await ws.SendAsync(_cachedInitPayload, WebSocketMessageType.Text, endOfMessage: true, _cts.Token).ConfigureAwait(false);
+                byte[] initBytes;
+                using (_socketLock.EnterScope())
+                {
+                    if (!ReferenceEquals(_cachedInitMap, currentMap) || _cachedInitPayload is null)
+                    {
+                        _cachedInitMap = currentMap;
+                        _cachedInitPayload = BuildInitJson(_state, currentMap);
+                    }
+
+                    initBytes = _cachedInitPayload;
+                }
+
+                await ws.SendAsync(initBytes, WebSocketMessageType.Text, endOfMessage: true, _cts.Token).ConfigureAwait(false);
             }
 
             byte[] recvBuf = new byte[1_024];
@@ -147,13 +170,16 @@ public sealed class BrowserBridge : IAsyncDisposable
                     break;
                 }
 
-                if (result.MessageType == WebSocketMessageType.Text)
+                if (result.MessageType == WebSocketMessageType.Text && result.EndOfMessage)
                 {
                     ApplyBrowserInput(recvBuf.AsSpan(0, result.Count));
                 }
             }
         }
         catch (WebSocketException)
+        {
+        }
+        catch (ObjectDisposedException)
         {
         }
         catch (OperationCanceledException)
@@ -175,20 +201,30 @@ public sealed class BrowserBridge : IAsyncDisposable
 
     private void ApplyBrowserInput(ReadOnlySpan<byte> utf8Json)
     {
-        using JsonDocument doc = JsonDocument.Parse(utf8Json.ToArray());
-        JsonElement root = doc.RootElement;
-        sbyte mx = root.TryGetProperty("mx", out JsonElement mxEl) ? (sbyte)mxEl.GetInt32() : (sbyte)0;
-        sbyte my = root.TryGetProperty("my", out JsonElement myEl) ? (sbyte)myEl.GetInt32() : (sbyte)0;
-        float aim = root.TryGetProperty("aim", out JsonElement aimEl) ? aimEl.GetSingle() : 0f;
-        bool fire = root.TryGetProperty("fire", out JsonElement fireEl) && fireEl.GetBoolean();
-        bool reload = root.TryGetProperty("reload", out JsonElement relEl) && relEl.GetBoolean();
-        bool respawn = root.TryGetProperty("respawn", out JsonElement respEl) && respEl.GetBoolean();
-        _state.SetBrowserInput(mx, my, aim, fire, reload, respawn);
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(utf8Json.ToArray());
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return;
+            }
+
+            sbyte mx = root.TryGetProperty("mx", out JsonElement mxEl) && mxEl.TryGetInt32(out int mxInt) ? (sbyte)Math.Clamp(mxInt, -1, 1) : (sbyte)0;
+            sbyte my = root.TryGetProperty("my", out JsonElement myEl) && myEl.TryGetInt32(out int myInt) ? (sbyte)Math.Clamp(myInt, -1, 1) : (sbyte)0;
+            float aim = root.TryGetProperty("aim", out JsonElement aimEl) && aimEl.TryGetSingle(out float aimVal) && float.IsFinite(aimVal) ? aimVal : 0f;
+            bool fire = root.TryGetProperty("fire", out JsonElement fireEl) && fireEl.ValueKind == JsonValueKind.True;
+            bool reload = root.TryGetProperty("reload", out JsonElement relEl) && relEl.ValueKind == JsonValueKind.True;
+            bool respawn = root.TryGetProperty("respawn", out JsonElement respEl) && respEl.ValueKind == JsonValueKind.True;
+            _state.SetBrowserInput(mx, my, aim, fire, reload, respawn);
+        }
+        catch (JsonException)
+        {
+        }
     }
 
-    private static byte[] BuildInitJson(ClientState state)
+    private static byte[] BuildInitJson(ClientState state, WorldMap map)
     {
-        WorldMap map = state.Map!;
         var walls = new List<int[]>(2048);
 
         // Merge contiguous horizontal solid tiles into rects so JSON payload stays tiny.
@@ -283,6 +319,5 @@ public sealed class BrowserBridge : IAsyncDisposable
         return Encoding.UTF8.GetBytes(sb.ToString());
     }
 
-    private static string EscapeJson(string s) =>
-        s.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal);
+    public static string EscapeJson(string s) => JsonEncodedText.Encode(s).ToString();
 }

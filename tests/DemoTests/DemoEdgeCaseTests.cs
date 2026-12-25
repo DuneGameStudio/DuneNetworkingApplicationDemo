@@ -130,12 +130,13 @@ public sealed class DemoEdgeCaseTests
         world.PlacePlayerForTest(pA, 128f, 128f);
         world.PlacePlayerForTest(pB, 300f, 128f);
 
-        // Replayed older AND exact duplicate intent sequences must be ignored.
+        // Replayed older, exact duplicate, AND Seq == 0 intent sequences must be ignored after first input.
         clientA.Send(new ActionIntentPacket { Seq = 10, MoveX = 0, MoveY = 0, AimAngleQ = 0, Flags = ActionFlags.None });
         await Task.Delay(15, ct);
         serverPump.Pump();
         clientA.Send(new ActionIntentPacket { Seq = 10, MoveX = 1, MoveY = 0, AimAngleQ = 0, Flags = ActionFlags.Fire });
         clientA.Send(new ActionIntentPacket { Seq = 9, MoveX = 1, MoveY = 0, AimAngleQ = 0, Flags = ActionFlags.Fire });
+        clientA.Send(new ActionIntentPacket { Seq = 0, MoveX = 1, MoveY = 0, AimAngleQ = 0, Flags = ActionFlags.Fire });
         await Task.Delay(15, ct);
         serverPump.Pump();
         world.Step(0.05);
@@ -192,7 +193,7 @@ public sealed class DemoEdgeCaseTests
         Assert.Contains(appA.Despawns, d => d.ObjectId == pB.Id && d.Reason == DespawnReason.Disconnected);
 
         await clientA.DisconnectAsync();
-        await server.StopAsync();
+        await server.StopAsync(TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -230,8 +231,13 @@ public sealed class DemoEdgeCaseTests
         Assert.True(join.Accepted);
         Assert.Equal(1, world.PlayerCount);
 
+        // Verify BrowserBridge JSON escaping handles quotes, backslashes, and control characters cleanly.
+        string escaped = DemoClient.BrowserBridge.EscapeJson("A\"B\\C\nD\r\t\0");
+        using var parsed = System.Text.Json.JsonDocument.Parse($"\"{escaped}\"");
+        Assert.Equal("A\"B\\C\nD\r\t\0", parsed.RootElement.GetString());
+
         await client.DisconnectAsync();
-        await server.StopAsync();
+        await server.StopAsync(TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -330,7 +336,7 @@ public sealed class DemoEdgeCaseTests
             await c.DisposeAsync();
         }
 
-        await server.StopAsync();
+        await server.StopAsync(TestContext.Current.CancellationToken);
     }
 
     private static async Task<JoinResponse> JoinAsync(DuneClient<EdgeClientApp> client, string name, ManualPumpDispatcher<GameWorld> serverPump, CancellationToken ct)

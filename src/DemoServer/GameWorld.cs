@@ -190,10 +190,9 @@ public sealed class GameWorld
             return;
         }
 
-        // Ignore exact duplicates and out-of-order / replayed old intent packets.
-        if (intent.Seq != 0 &&
-            player.HasInputSeq &&
-            unchecked((int)(intent.Seq - player.LastInputSeq)) <= 0)
+        // Ignore exact duplicates and out-of-order / replayed old intent packets (including Seq == 0 after first input).
+        if (player.HasInputSeq &&
+            (intent.Seq == 0 || unchecked((int)(intent.Seq - player.LastInputSeq)) <= 0))
         {
             return;
         }
@@ -237,7 +236,7 @@ public sealed class GameWorld
                 TotalRejectedShots++;
             }
 
-            if (_simTime >= p.RespawnAvailableAt || (p.PendingRespawn && _simTime >= p.RespawnAvailableAt))
+            if (_simTime >= p.RespawnAvailableAt)
             {
                 RespawnPlayer(p);
             }
@@ -355,7 +354,7 @@ public sealed class GameWorld
             HitKind = hitKind,
         };
 
-        BroadcastToNearby(fromX, fromY, in shotPkt);
+        BroadcastToNearby(fromX, fromY, in shotPkt, mustNotifyA: shooter, mustNotifyB: hitTarget);
 
         if (hitTarget is not null)
         {
@@ -387,7 +386,7 @@ public sealed class GameWorld
                 Killed = killed,
             };
 
-            BroadcastToNearby(hitTarget.X, hitTarget.Y, in dmgPkt);
+            BroadcastToNearby(hitTarget.X, hitTarget.Y, in dmgPkt, mustNotifyA: shooter, mustNotifyB: hitTarget);
         }
     }
 
@@ -543,7 +542,12 @@ public sealed class GameWorld
         });
     }
 
-    private void BroadcastToNearby<TPacket>(float x, float y, in TPacket packet)
+    private void BroadcastToNearby<TPacket>(
+        float x,
+        float y,
+        in TPacket packet,
+        PlayerEntity? mustNotifyA = null,
+        PlayerEntity? mustNotifyB = null)
         where TPacket : IPacketData<TPacket>
     {
         float r = GameConstants.AoiRadius;
@@ -553,6 +557,8 @@ public sealed class GameWorld
         int minCy = Math.Clamp((int)MathF.Floor((y - r) / GameConstants.SpatialCellSize), 0, _gridSide - 1);
         int maxCy = Math.Clamp((int)MathF.Floor((y + r) / GameConstants.SpatialCellSize), 0, _gridSide - 1);
 
+        bool notifiedA = mustNotifyA is null;
+        bool notifiedB = mustNotifyB is null || ReferenceEquals(mustNotifyA, mustNotifyB);
         int sent = 0;
         for (int cy = minCy; cy <= maxCy; cy++)
         {
@@ -568,13 +574,33 @@ public sealed class GameWorld
                     if ((dx * dx) + (dy * dy) <= rSq)
                     {
                         viewer.Peer.Send(in packet);
+                        if (ReferenceEquals(viewer, mustNotifyA))
+                        {
+                            notifiedA = true;
+                        }
+                        else if (ReferenceEquals(viewer, mustNotifyB))
+                        {
+                            notifiedB = true;
+                        }
+
                         if (++sent >= GameConstants.MaxVisibleObjects + 1)
                         {
-                            return;
+                            goto EnsureDirect;
                         }
                     }
                 }
             }
+        }
+
+    EnsureDirect:
+        if (!notifiedA)
+        {
+            mustNotifyA!.Peer.Send(in packet);
+        }
+
+        if (!notifiedB)
+        {
+            mustNotifyB!.Peer.Send(in packet);
         }
     }
 
@@ -687,8 +713,19 @@ public sealed class GameWorld
             return $"P{id}";
         }
 
-        string trimmed = name.Trim();
-        return trimmed.Length <= 16 ? trimmed : trimmed[..16];
+        Span<char> buf = stackalloc char[16];
+        int len = 0;
+        ReadOnlySpan<char> trimmed = name.AsSpan().Trim();
+        for (int i = 0; i < trimmed.Length && len < buf.Length; i++)
+        {
+            char c = trimmed[i];
+            if (!char.IsControl(c))
+            {
+                buf[len++] = c;
+            }
+        }
+
+        return len == 0 ? $"P{id}" : new string(buf[..len]);
     }
 
     public sealed class PlayerEntity
