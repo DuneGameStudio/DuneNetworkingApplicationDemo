@@ -31,7 +31,7 @@ A lightweight, **server-authoritative top-down 2D shooter proof of concept** bui
 
 ```bash
 dotnet build DuneNetworkingApplicationDemo.sln -c Release
-dotnet test DuneNetworkingApplicationDemo.sln -c Release
+dotnet test -c Release
 ```
 
 ## How to Run

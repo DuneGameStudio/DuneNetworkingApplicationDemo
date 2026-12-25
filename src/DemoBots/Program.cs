@@ -14,7 +14,18 @@ int botCount = GetIntArg(args, "--bots", 1_000);
 int durationSeconds = GetIntArg(args, "--duration", 10);
 int inputHz = Math.Clamp(GetIntArg(args, "--input-hz", 10), 1, 30);
 
-IPAddress ip = IPAddress.TryParse(host, out IPAddress? parsed) ? parsed : (await Dns.GetHostAddressesAsync(host))[0];
+IPAddress ip;
+if (!IPAddress.TryParse(host, out IPAddress? parsed))
+{
+    IPAddress[] resolved = await Dns.GetHostAddressesAsync(host);
+    ip = Array.Find(resolved, static a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+        ?? resolved[0];
+}
+else
+{
+    ip = parsed;
+}
+
 var endpoint = new IPEndPoint(ip, port);
 
 // Single shared dispatcher across ALL bots (avoids spawning thousands of threads).
@@ -44,7 +55,7 @@ var states = new List<BotState>(botCount);
 Console.WriteLine($"Spawning {botCount} real DuneClient TCP bots against {endpoint} for {durationSeconds}s...");
 var connectSw = Stopwatch.StartNew();
 
-var connectGate = new SemaphoreSlim(64);
+using var connectGate = new SemaphoreSlim(64);
 var connectLock = new Lock();
 var connectTasks = new Task[botCount];
 
@@ -87,9 +98,11 @@ for (int i = 0; i < botCount; i++)
                 return;
             }
 
+            using var joinCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             CorrelationResult<JoinResponse> join = await client.SendRequestAsync<JoinRequest, JoinResponse>(
                 new JoinRequest { Name = $"Bot{id}" },
-                TimeSpan.FromSeconds(10));
+                TimeSpan.FromSeconds(10),
+                joinCts.Token);
 
             if (!join.IsSuccess || !join.Response.Accepted)
             {

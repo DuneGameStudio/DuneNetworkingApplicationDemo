@@ -325,8 +325,76 @@ public sealed class AuthoritativeGameTests
         await pumpStop.CancelAsync();
         await serverLoop;
         await server.StopAsync(TestContext.Current.CancellationToken);
+        serverPump.Pump();
 
         Assert.Equal(0, world.PlayerCount);
         Assert.Equal(0, server.ActivePeerCount);
+    }
+
+    [Fact]
+    public async Task DuplicateIntentSeq_IsIgnored_And_DualStack_Localhost_Connects()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var map = new WorldMap(GameConstants.DefaultMapSeed, 64, 64);
+        var world = new GameWorld(map);
+        using var serverPump = new ManualPumpDispatcher<GameWorld>();
+
+        await using var server = new DuneServer<GameWorld>(
+            world,
+            GameWorld.CreateRegistry(),
+            serverPump,
+            new DuneServerOptions<GameWorld>
+            {
+                BindEndPoint = new IPEndPoint(IPAddress.IPv6Any, 0),
+                Listener = new ListenerOptions { DualMode = true },
+                Transport = new NetworkHostOptions { MaxConnections = 8 },
+                OnPeerDisconnected = (peer, _) => peer.App.OnPeerDisconnected(peer),
+            });
+        server.Start();
+
+        await using var clientDisp = new ShardedWorkerDispatcher<TestClientApp>(workerCount: 1);
+        var clientReg = TestClientApp.CreateRegistry();
+        clientReg.Freeze();
+
+        await using var client = new DuneClient<TestClientApp>(new TestClientApp(), clientReg, clientDisp, new DuneClientOptions<TestClientApp>
+        {
+            RemoteEndPoint = new DnsEndPoint("localhost", server.BoundEndPoint!.Port),
+            Reconnect = new ReconnectPolicy { Enabled = false },
+        });
+
+        Assert.True((await client.ConnectAsync(ct)).IsSuccess);
+
+        ValueTask<CorrelationResult<JoinResponse>> j = client.SendRequestAsync<JoinRequest, JoinResponse>(
+            new JoinRequest { Name = "DupTest" },
+            TimeSpan.FromSeconds(5),
+            ct);
+        while (!j.IsCompleted)
+        {
+            serverPump.Pump();
+            await Task.Delay(2, ct);
+        }
+
+        JoinResponse join = (await j).Response;
+        Assert.True(join.Accepted);
+        Assert.True(world.TryGetPlayer(join.PlayerId, out GameWorld.PlayerEntity? player));
+
+        // Send Seq=10 with no fire, then duplicate Seq=10 AND Seq=0 WITH Fire -> both must be rejected!
+        client.Send(new ActionIntentPacket { Seq = 10, MoveX = 0, MoveY = 0, AimAngleQ = 0, Flags = ActionFlags.None });
+        client.Send(new ActionIntentPacket { Seq = 10, MoveX = 1, MoveY = 0, AimAngleQ = 0, Flags = ActionFlags.Fire });
+        client.Send(new ActionIntentPacket { Seq = 0, MoveX = 1, MoveY = 0, AimAngleQ = 0, Flags = ActionFlags.Fire });
+        await Task.Delay(25, ct);
+        serverPump.Pump();
+        world.Step(0.05);
+
+        Assert.Equal(10u, player!.LastInputSeq);
+        Assert.Equal(0, world.TotalValidShots);
+
+        // Verify BrowserBridge JSON escaping handles quotes, backslashes, and control characters cleanly.
+        string escaped = DemoClient.BrowserBridge.EscapeJson("A\"B\\C\nD\r\t\0");
+        using var parsed = System.Text.Json.JsonDocument.Parse($"\"{escaped}\"");
+        Assert.Equal("A\"B\\C\nD\r\t\0", parsed.RootElement.GetString());
+
+        await client.DisconnectAsync();
+        await server.StopAsync(ct);
     }
 }

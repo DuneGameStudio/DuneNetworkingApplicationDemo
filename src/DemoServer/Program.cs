@@ -24,7 +24,7 @@ await using var server = new DuneServer<GameWorld>(
     dispatcher,
     new DuneServerOptions<GameWorld>
     {
-        BindEndPoint = new IPEndPoint(IPAddress.Any, port),
+        BindEndPoint = new IPEndPoint(IPAddress.IPv6Any, port),
         Transport = new NetworkHostOptions
         {
             MaxConnections = maxConnections,
@@ -36,7 +36,7 @@ await using var server = new DuneServer<GameWorld>(
             ReaperInterval = TimeSpan.FromMilliseconds(500),
             PartialFrameTimeout = TimeSpan.FromSeconds(10),
         },
-        Listener = new ListenerOptions { Backlog = 2_048 },
+        Listener = new ListenerOptions { Backlog = 2_048, DualMode = true },
         MaxConsecutiveSendDrops = 20,
         OnPeerDisconnected = (peer, _) => peer.App.OnPeerDisconnected(peer),
         OnPacketDropped = _ => Interlocked.Increment(ref packetDrops),

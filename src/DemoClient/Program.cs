@@ -6,6 +6,7 @@ using DuneNetworking;
 using DuneNetworkingInfrastructure;
 using DuneNetworkingInfrastructure.Correlation;
 using DuneNetworkingInfrastructure.Dispatch;
+using DuneNetworkingInfrastructure.Peers;
 
 string host = GetStringArg(args, "--host", "127.0.0.1");
 int port = GetIntArg(args, "--port", GameConstants.DefaultPort);
@@ -15,6 +16,13 @@ string name = GetStringArg(args, "--name", $"Player{Random.Shared.Next(100, 999)
 var state = new ClientState();
 var registry = ClientState.CreateRegistry();
 using var pump = new ManualPumpDispatcher<ClientState>();
+
+using var cts = new CancellationTokenSource();
+Console.CancelKeyPress += (_, e) =>
+{
+    e.Cancel = true;
+    cts.Cancel();
+};
 
 await using var client = new DuneClient<ClientState>(
     state,
@@ -35,54 +43,57 @@ await using var client = new DuneClient<ClientState>(
     });
 
 Console.WriteLine($"Connecting to DemoServer {host}:{port} as '{name}'...");
-ConnectResult conn = await client.ConnectAsync();
+ConnectResult conn = await client.ConnectAsync(cts.Token);
 if (!conn.IsSuccess)
 {
     Console.Error.WriteLine($"Failed to connect: {conn.SocketError} (TimedOut={conn.TimedOut})");
     return;
 }
 
-ValueTask<CorrelationResult<JoinResponse>> joinTask = client.SendRequestAsync<JoinRequest, JoinResponse>(
-    new JoinRequest { Name = name },
-    TimeSpan.FromSeconds(5));
-
-while (!joinTask.IsCompleted)
+DunePeer<ClientState>? joinedPeer = client.Peer;
+JoinResponse? initialJoin = await TryJoinAsync(client, pump, name, cts.Token);
+if (initialJoin is null)
 {
-    pump.Pump();
-    await Task.Delay(5);
-}
-
-CorrelationResult<JoinResponse> joinRes = await joinTask;
-if (!joinRes.IsSuccess || !joinRes.Response.Accepted)
-{
-    Console.Error.WriteLine($"Join rejected or failed: {joinRes.Failure}");
+    Console.Error.WriteLine("Join rejected or failed.");
     return;
 }
 
-state.ApplyJoin(joinRes.Response);
+state.ApplyJoin(initialJoin.Value);
 
 await using var bridge = new BrowserBridge(webPort, state);
 bridge.Start();
 Console.WriteLine($"Joined as Player #{state.MyPlayerId}! Open {bridge.Url} in your browser to play.");
 
-using var cts = new CancellationTokenSource();
-Console.CancelKeyPress += (_, e) =>
-{
-    e.Cancel = true;
-    cts.Cancel();
-};
-
 const double FrameSeconds = 1.0 / 30.0;
 long frameTicks = (long)(FrameSeconds * Stopwatch.Frequency);
 long nextFrame = Stopwatch.GetTimestamp();
 
-while (!cts.IsCancellationRequested && client.IsConnected)
+while (!cts.IsCancellationRequested &&
+       client.State is ClientConnectionState.Connected or ClientConnectionState.Reconnecting)
 {
     pump.Pump();
     state.AdvanceClock(FrameSeconds);
 
-    ActionIntentPacket intent = state.ConsumeNextIntent();
-    client.Send(in intent);
+    DunePeer<ClientState>? activePeer = client.Peer;
+    if (activePeer is not null && activePeer.IsConnected)
+    {
+        if (!ReferenceEquals(activePeer, joinedPeer))
+        {
+            JoinResponse? reJoin = await TryJoinAsync(client, pump, name, cts.Token);
+            if (reJoin is not null)
+            {
+                state.ApplyJoin(reJoin.Value);
+                joinedPeer = activePeer;
+                Console.WriteLine($"Reconnected and re-joined as Player #{state.MyPlayerId}!");
+            }
+        }
+        else
+        {
+            ActionIntentPacket intent = state.ConsumeNextIntent();
+            client.Send(in intent);
+        }
+    }
+
     await bridge.PushSnapshotAsync();
 
     nextFrame += frameTicks;
@@ -92,7 +103,14 @@ while (!cts.IsCancellationRequested && client.IsConnected)
         int ms = (int)((rem * 1000) / Stopwatch.Frequency);
         if (ms > 0)
         {
-            await Task.Delay(ms, cts.Token).ContinueWith(_ => { }, TaskScheduler.Default);
+            try
+            {
+                await Task.Delay(ms, cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
         }
     }
     else
@@ -102,6 +120,34 @@ while (!cts.IsCancellationRequested && client.IsConnected)
 }
 
 await client.DisconnectAsync();
+
+static async Task<JoinResponse?> TryJoinAsync(
+    DuneClient<ClientState> client,
+    ManualPumpDispatcher<ClientState> pump,
+    string playerName,
+    CancellationToken ct)
+{
+    ValueTask<CorrelationResult<JoinResponse>> joinTask = client.SendRequestAsync<JoinRequest, JoinResponse>(
+        new JoinRequest { Name = playerName },
+        TimeSpan.FromSeconds(5),
+        ct);
+
+    while (!joinTask.IsCompleted)
+    {
+        pump.Pump();
+        try
+        {
+            await Task.Delay(5, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    CorrelationResult<JoinResponse> joinRes = await joinTask;
+    return joinRes.IsSuccess && joinRes.Response.Accepted ? joinRes.Response : null;
+}
 
 static string GetStringArg(string[] args, string name, string fallback)
 {
