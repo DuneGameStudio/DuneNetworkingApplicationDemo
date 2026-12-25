@@ -1,6 +1,7 @@
 # Dune Authoritative 2D Arena Demo
 
 [![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)](#)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![.NET](https://img.shields.io/badge/.NET-11.0-512BD4.svg)](https://dotnet.microsoft.com/)
 [![C#](https://img.shields.io/badge/C%23-15-239120.svg)](#)
 [![Built With](https://img.shields.io/badge/built%20with-DuneNetworking%20v1.0.0%20%2B%20Infra%20v1.0.0-success.svg)](#)
@@ -46,3 +47,7 @@ dotnet run -c Release --project src/DemoBots -- --bots 2000 --host 127.0.0.1 --p
 dotnet run -c Release --project src/DemoClient -- --host 127.0.0.1 --port 7777 --web-port 8080
 # Open http://127.0.0.1:8080/
 ```
+
+## License
+
+Licensed under the [MIT License](LICENSE) — free to use, modify, and distribute (including commercially) as long as the copyright notice (`Abdulrahman Hashem, Dune Game Studio`) and license text are included.
