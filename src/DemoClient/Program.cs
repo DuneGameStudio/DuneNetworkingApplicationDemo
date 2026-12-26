@@ -8,10 +8,19 @@ using DuneNetworkingInfrastructure.Correlation;
 using DuneNetworkingInfrastructure.Dispatch;
 using DuneNetworkingInfrastructure.Peers;
 
-string host = GetStringArg(args, "--host", "127.0.0.1");
-int port = GetIntArg(args, "--port", GameConstants.DefaultPort);
-int webPort = GetIntArg(args, "--web-port", GameConstants.DefaultWebPort);
-string name = GetStringArg(args, "--name", $"Player{Random.Shared.Next(100, 999)}");
+if (!TryGetStringArg(args, "--host", "127.0.0.1", out string host) ||
+    !TryGetIntArg(args, "--port", GameConstants.DefaultPort, 1, 65_535, out int port) ||
+    !TryGetIntArg(args, "--web-port", GameConstants.DefaultWebPort, 1, 65_535, out int webPort) ||
+    !TryGetStringArg(args, "--name", $"Player{Random.Shared.Next(100, 999)}", out string name))
+{
+    return 1;
+}
+
+if (string.IsNullOrWhiteSpace(host))
+{
+    Console.Error.WriteLine("Invalid --host value: cannot be empty or whitespace.");
+    return 1;
+}
 
 var state = new ClientState();
 var registry = ClientState.CreateRegistry();
@@ -43,30 +52,50 @@ await using var client = new DuneClient<ClientState>(
     });
 
 Console.WriteLine($"Connecting to DemoServer {host}:{port} as '{name}'...");
-ConnectResult conn = await client.ConnectAsync(cts.Token);
+ConnectResult conn;
+try
+{
+    conn = await client.ConnectAsync(cts.Token);
+}
+catch (OperationCanceledException)
+{
+    Console.WriteLine("Connection canceled.");
+    return 0;
+}
+
 if (!conn.IsSuccess)
 {
     Console.Error.WriteLine($"Failed to connect: {conn.SocketError} (TimedOut={conn.TimedOut})");
-    return;
+    return 1;
 }
 
 DunePeer<ClientState>? joinedPeer = client.Peer;
-JoinResponse? initialJoin = await TryJoinAsync(client, pump, name, cts.Token);
-if (initialJoin is null)
+JoinOutcome initialJoin = await TryJoinAsync(client, pump, name, cts.Token);
+if (cts.IsCancellationRequested)
 {
-    Console.Error.WriteLine("Join rejected or failed.");
-    return;
+    await client.DisconnectAsync();
+    return 0;
 }
 
-state.ApplyJoin(initialJoin.Value);
+if (initialJoin.Response is null)
+{
+    Console.Error.WriteLine(initialJoin.ExplicitlyRejected ? "Join rejected by server." : "Join failed.");
+    await client.DisconnectAsync();
+    return 1;
+}
+
+state.ApplyJoin(initialJoin.Response.Value);
 
 await using var bridge = new BrowserBridge(webPort, state);
 bridge.Start();
 Console.WriteLine($"Joined as Player #{state.MyPlayerId}! Open {bridge.Url} in your browser to play.");
 
 const double FrameSeconds = 1.0 / 30.0;
+const int MaxReJoinAttempts = 5;
 long frameTicks = (long)(FrameSeconds * Stopwatch.Frequency);
 long nextFrame = Stopwatch.GetTimestamp();
+int reJoinAttempts = 0;
+long nextReJoinRetryTicks = 0;
 
 while (!cts.IsCancellationRequested &&
        client.State is ClientConnectionState.Connected or ClientConnectionState.Reconnecting)
@@ -79,16 +108,46 @@ while (!cts.IsCancellationRequested &&
     {
         if (!ReferenceEquals(activePeer, joinedPeer))
         {
-            JoinResponse? reJoin = await TryJoinAsync(client, pump, name, cts.Token);
-            if (reJoin is not null)
+            long now = Stopwatch.GetTimestamp();
+            if (now >= nextReJoinRetryTicks)
             {
-                state.ApplyJoin(reJoin.Value);
-                joinedPeer = activePeer;
-                Console.WriteLine($"Reconnected and re-joined as Player #{state.MyPlayerId}!");
+                JoinOutcome reJoin = await TryJoinAsync(client, pump, name, cts.Token);
+                if (cts.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                if (reJoin.Response is not null)
+                {
+                    state.ApplyJoin(reJoin.Response.Value);
+                    joinedPeer = activePeer;
+                    reJoinAttempts = 0;
+                    nextReJoinRetryTicks = 0;
+                    Console.WriteLine($"Reconnected and re-joined as Player #{state.MyPlayerId}!");
+                }
+                else if (reJoin.ExplicitlyRejected)
+                {
+                    Console.Error.WriteLine("Re-join explicitly rejected by server; stopping.");
+                    break;
+                }
+                else
+                {
+                    reJoinAttempts++;
+                    if (reJoinAttempts >= MaxReJoinAttempts)
+                    {
+                        Console.Error.WriteLine($"Failed to re-join after {MaxReJoinAttempts} attempts; stopping.");
+                        break;
+                    }
+
+                    double backoffSeconds = Math.Min(2.0, 0.25 * reJoinAttempts);
+                    nextReJoinRetryTicks = Stopwatch.GetTimestamp() + (long)(backoffSeconds * Stopwatch.Frequency);
+                }
             }
         }
         else
         {
+            reJoinAttempts = 0;
+            nextReJoinRetryTicks = 0;
             ActionIntentPacket intent = state.ConsumeNextIntent();
             client.Send(in intent);
         }
@@ -120,8 +179,9 @@ while (!cts.IsCancellationRequested &&
 }
 
 await client.DisconnectAsync();
+return 0;
 
-static async Task<JoinResponse?> TryJoinAsync(
+static async Task<JoinOutcome> TryJoinAsync(
     DuneClient<ClientState> client,
     ManualPumpDispatcher<ClientState> pump,
     string playerName,
@@ -141,37 +201,80 @@ static async Task<JoinResponse?> TryJoinAsync(
         }
         catch (OperationCanceledException)
         {
-            return null;
+            return new JoinOutcome(null, ExplicitlyRejected: false);
         }
     }
 
-    CorrelationResult<JoinResponse> joinRes = await joinTask;
-    return joinRes.IsSuccess && joinRes.Response.Accepted ? joinRes.Response : null;
-}
-
-static string GetStringArg(string[] args, string name, string fallback)
-{
-    for (int i = 0; i < args.Length - 1; i++)
+    CorrelationResult<JoinResponse> joinRes;
+    try
     {
-        if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase))
-        {
-            return args[i + 1];
-        }
+        joinRes = await joinTask;
     }
-
-    return fallback;
-}
-
-static int GetIntArg(string[] args, string name, int fallback)
-{
-    for (int i = 0; i < args.Length - 1; i++)
+    catch (OperationCanceledException)
     {
-        if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase) &&
-            int.TryParse(args[i + 1], out int value))
-        {
-            return value;
-        }
+        return new JoinOutcome(null, ExplicitlyRejected: false);
     }
 
-    return fallback;
+    if (!joinRes.IsSuccess)
+    {
+        return new JoinOutcome(null, ExplicitlyRejected: false);
+    }
+
+    return joinRes.Response.Accepted
+        ? new JoinOutcome(joinRes.Response, ExplicitlyRejected: false)
+        : new JoinOutcome(null, ExplicitlyRejected: true);
 }
+
+static bool TryGetStringArg(string[] args, string name, string fallback, out string result)
+{
+    result = fallback;
+    for (int i = 0; i < args.Length; i++)
+    {
+        if (!string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase))
+        {
+            continue;
+        }
+
+        if (i + 1 >= args.Length)
+        {
+            Console.Error.WriteLine($"Missing value for {name}.");
+            return false;
+        }
+
+        result = args[i + 1];
+        return true;
+    }
+
+    return true;
+}
+
+static bool TryGetIntArg(string[] args, string name, int fallback, int min, int max, out int result)
+{
+    result = fallback;
+    for (int i = 0; i < args.Length; i++)
+    {
+        if (!string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase))
+        {
+            continue;
+        }
+
+        if (i + 1 >= args.Length)
+        {
+            Console.Error.WriteLine($"Missing value for {name}.");
+            return false;
+        }
+
+        if (!int.TryParse(args[i + 1], out int value) || value < min || value > max)
+        {
+            Console.Error.WriteLine($"Invalid {name} value '{args[i + 1]}': must be an integer in [{min}, {max}].");
+            return false;
+        }
+
+        result = value;
+        return true;
+    }
+
+    return true;
+}
+
+readonly record struct JoinOutcome(JoinResponse? Response, bool ExplicitlyRejected);

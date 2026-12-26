@@ -6,16 +6,28 @@ using DuneNetworking;
 using DuneNetworkingInfrastructure;
 using DuneNetworkingInfrastructure.Dispatch;
 
-int port = GetIntArg(args, "--port", GameConstants.DefaultPort);
-int maxConnections = GetIntArg(args, "--max-connections", 4_096);
-int tickRateHz = Math.Clamp(GetIntArg(args, "--tick-hz", GameConstants.DefaultTickRateHz), 5, 60);
-int seed = GetIntArg(args, "--seed", GameConstants.DefaultMapSeed);
-int tiles = GetIntArg(args, "--tiles", GameConstants.DefaultTilesPerSide);
+if (!TryGetIntArg(args, "--port", GameConstants.DefaultPort, 1, 65_535, out int port) ||
+    !TryGetIntArg(args, "--max-connections", 4_096, 1, 100_000, out int maxConnections) ||
+    !TryGetIntArg(args, "--tick-hz", GameConstants.DefaultTickRateHz, 5, 60, out int tickRateHz) ||
+    !TryGetIntArg(args, "--seed", GameConstants.DefaultMapSeed, int.MinValue, int.MaxValue, out int seed) ||
+    !TryGetIntArg(args, "--tiles", GameConstants.DefaultTilesPerSide, 16, 1_024, out int tiles))
+{
+    return 1;
+}
+
+if (tiles % 16 != 0)
+{
+    Console.Error.WriteLine($"Invalid --tiles value '{tiles}': must be a multiple of 16 in [16, 1024].");
+    return 1;
+}
+
+int maxQueuedItems = Math.Max(4_096, maxConnections * 16);
+int maxPumpPerTick = Math.Max(2_048, maxConnections * 4);
 
 var map = new WorldMap(seed, tiles, GameConstants.DefaultTileSize);
 var world = new GameWorld(map);
 var registry = GameWorld.CreateRegistry();
-using var dispatcher = new ManualPumpDispatcher<GameWorld>();
+using var dispatcher = new ManualPumpDispatcher<GameWorld>(maxQueuedItems: maxQueuedItems);
 long packetDrops = 0;
 
 await using var server = new DuneServer<GameWorld>(
@@ -33,8 +45,9 @@ await using var server = new DuneServer<GameWorld>(
             SendBufferBytes = 32_768,
             MaxPayloadLength = 4_096,
             MaxInFlightReceiveSlabs = 4,
-            ReaperInterval = TimeSpan.FromMilliseconds(500),
+            ReaperInterval = TimeSpan.FromSeconds(1),
             PartialFrameTimeout = TimeSpan.FromSeconds(10),
+            IdleTimeout = TimeSpan.FromSeconds(30),
         },
         Listener = new ListenerOptions { Backlog = 2_048, DualMode = true },
         MaxConsecutiveSendDrops = 20,
@@ -63,7 +76,7 @@ int ticksInWindow = 0;
 while (!cts.IsCancellationRequested)
 {
     long start = Stopwatch.GetTimestamp();
-    dispatcher.Pump();
+    dispatcher.Pump(maxPumpPerTick);
     world.Step(tickSeconds);
     double elapsedMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
 
@@ -109,17 +122,33 @@ while (!cts.IsCancellationRequested)
 
 Console.WriteLine("Shutting down DemoServer...");
 await server.StopAsync();
+return 0;
 
-static int GetIntArg(string[] args, string name, int fallback)
+static bool TryGetIntArg(string[] args, string name, int fallback, int min, int max, out int result)
 {
-    for (int i = 0; i < args.Length - 1; i++)
+    result = fallback;
+    for (int i = 0; i < args.Length; i++)
     {
-        if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase) &&
-            int.TryParse(args[i + 1], out int value))
+        if (!string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase))
         {
-            return value;
+            continue;
         }
+
+        if (i + 1 >= args.Length)
+        {
+            Console.Error.WriteLine($"Missing value for {name}.");
+            return false;
+        }
+
+        if (!int.TryParse(args[i + 1], out int value) || value < min || value > max)
+        {
+            Console.Error.WriteLine($"Invalid {name} value '{args[i + 1]}': must be an integer in [{min}, {max}].");
+            return false;
+        }
+
+        result = value;
+        return true;
     }
 
-    return fallback;
+    return true;
 }

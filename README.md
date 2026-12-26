@@ -10,7 +10,7 @@ A lightweight, **server-authoritative top-down 2D shooter proof of concept** bui
 
 ## What It Shows
 
-- **100% server-authoritative:** Clients only send compact 10-byte `ActionIntentPacket` requests (`MoveX`, `MoveY`, `AimAngle`, `Fire` / `Reload` / `Respawn`). Clients never send positions, hits, ammo, or health.
+- **100% server-authoritative:** Clients only send compact 9-byte `ActionIntentPacket` payload requests (`Seq`, `MoveX`, `MoveY`, `AimAngleQ`, `Fire` / `Reload`). Clients never send positions, hits, ammo, or health.
 - **Per-object directives:** The server validates every intent on a single-threaded fixed-tick loop driven by `ManualPumpDispatcher<GameWorld>` (zero simulation locks) and sends exact directives (`SpawnObject`, `BatchMoveObjects`, `ShotFired`, `ObjectDamaged`, `DespawnObject`, `SelfStatus`).
 - **Massive deterministic map:** Seeded `16,384 × 16,384` map (`256 × 256` tiles, generated identically on server and client with `0` bytes of map transfer), spatial hash grid (`256`-unit cells), and AOI-scoped batched replication capped per player.
 
@@ -37,11 +37,11 @@ dotnet test -c Release
 ## How to Run
 
 ```bash
-# 1. Start the authoritative server
-dotnet run -c Release --project src/DemoServer -- --port 7777 --max-connections 4096
+# 1. Start the authoritative server (defaults: --port 7777 --max-connections 4096 --tick-hz 20 --tiles 256)
+dotnet run -c Release --project src/DemoServer -- --port 7777 --max-connections 4096 --tick-hz 20 --tiles 256
 
 # 2. (Optional) Spawn 2,000 real TCP bots in another terminal
-dotnet run -c Release --project src/DemoBots -- --bots 2000 --host 127.0.0.1 --port 7777 --duration 15
+dotnet run -c Release --project src/DemoBots -- --bots 2000 --host 127.0.0.1 --port 7777 --duration 15 --input-hz 10
 
 # 3. Play in your browser (connects a real DuneClient over TCP to DemoServer)
 dotnet run -c Release --project src/DemoClient -- --host 127.0.0.1 --port 7777 --web-port 8080

@@ -55,7 +55,6 @@
     let mouseX = 0, mouseY = 0;
     let mouseDown = false;
     let wantReload = false;
-    let wantRespawn = false;
 
     function resize() { canvas.width = window.innerWidth; canvas.height = window.innerHeight; }
     window.addEventListener('resize', resize);
@@ -65,18 +64,25 @@
       const k = e.key.toLowerCase();
       keys.add(k);
       if (k === 'r') wantReload = true;
-      if (k === ' ') wantRespawn = true;
     });
     window.addEventListener('keyup', e => keys.delete(e.key.toLowerCase()));
+    window.addEventListener('blur', () => {
+      keys.clear();
+      mouseDown = false;
+    });
     canvas.addEventListener('mousemove', e => { mouseX = e.clientX; mouseY = e.clientY; });
     canvas.addEventListener('mousedown', e => { if (e.button === 0) mouseDown = true; });
     window.addEventListener('mouseup', e => { if (e.button === 0) mouseDown = false; });
 
     const ws = new WebSocket(`ws://${location.host}/ws`);
     ws.onmessage = ev => {
-      const msg = JSON.parse(ev.data);
-      if (msg.type === 'init') initData = msg;
-      else if (msg.type === 'state') state = msg;
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg && msg.type === 'init') initData = msg;
+        else if (msg && msg.type === 'state') state = msg;
+      } catch {
+        // Ignore malformed JSON frames.
+      }
     };
 
     setInterval(() => {
@@ -85,9 +91,8 @@
       const my = (keys.has('s') || keys.has('arrowdown') ? 1 : 0) - (keys.has('w') || keys.has('arrowup') ? 1 : 0);
       const aim = Math.atan2(mouseY - canvas.height / 2, mouseX - canvas.width / 2);
       const fire = mouseDown || keys.has(' ');
-      ws.send(JSON.stringify({ mx, my, aim, fire, reload: wantReload, respawn: wantRespawn }));
+      ws.send(JSON.stringify({ mx, my, aim, fire, reload: wantReload }));
       wantReload = false;
-      wantRespawn = false;
     }, 33);
 
     function drawPlayer(p, isMe) {

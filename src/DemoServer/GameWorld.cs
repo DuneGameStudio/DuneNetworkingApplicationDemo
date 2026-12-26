@@ -1,3 +1,4 @@
+using System.Globalization;
 using DemoShared;
 using DuneNetworking;
 using DuneNetworkingInfrastructure.Packets;
@@ -70,12 +71,19 @@ public sealed class GameWorld
         RemoveFromCell(player);
         _players.Remove(player.Id);
 
-        int idx = _playerList.IndexOf(player);
-        if (idx >= 0)
+        int idx = player.ListIndex;
+        if ((uint)idx < (uint)_playerList.Count && ReferenceEquals(_playerList[idx], player))
         {
             int last = _playerList.Count - 1;
-            _playerList[idx] = _playerList[last];
+            if (idx < last)
+            {
+                PlayerEntity moved = _playerList[last];
+                _playerList[idx] = moved;
+                moved.ListIndex = idx;
+            }
+
             _playerList.RemoveAt(last);
+            player.ListIndex = -1;
         }
     }
 
@@ -161,6 +169,8 @@ public sealed class GameWorld
         var player = new PlayerEntity(_nextPlayerId++, cleanName, peer, sx, sy)
         {
             SpawnProtectUntil = _simTime + GameConstants.SpawnProtectionSeconds,
+            WasSpawnProtected = true,
+            ListIndex = _playerList.Count,
         };
 
         peer.UserState = player;
@@ -190,19 +200,21 @@ public sealed class GameWorld
             return;
         }
 
-        // Ignore exact duplicates and out-of-order / replayed old intent packets (including Seq == 0 after first input).
-        if (player.HasInputSeq &&
-            (intent.Seq == 0 || unchecked((int)(intent.Seq - player.LastInputSeq)) <= 0))
+        // Reject Seq == 0 outright so it cannot bypass the replay guard before the first nonzero Seq.
+        if (intent.Seq == 0)
+        {
+            return;
+        }
+
+        // Ignore exact duplicates and out-of-order / replayed old intent packets.
+        if (player.HasInputSeq && unchecked((int)(intent.Seq - player.LastInputSeq)) <= 0)
         {
             return;
         }
 
         // Never trust client ranges: clamp strictly to unit intent [-1, 1].
-        if (intent.Seq != 0)
-        {
-            player.HasInputSeq = true;
-            player.LastInputSeq = intent.Seq;
-        }
+        player.HasInputSeq = true;
+        player.LastInputSeq = intent.Seq;
         player.MoveX = Math.Clamp(intent.MoveX, (sbyte)-1, (sbyte)1);
         player.MoveY = Math.Clamp(intent.MoveY, (sbyte)-1, (sbyte)1);
         player.AimAngleQ = intent.AimAngleQ;
@@ -216,16 +228,22 @@ public sealed class GameWorld
         {
             player.PendingReload = true;
         }
-
-        if ((intent.Flags & ActionFlags.Respawn) != 0)
-        {
-            player.PendingRespawn = true;
-        }
     }
 
     private void SimulatePlayer(PlayerEntity p, double dt)
     {
         p.MovedOrChangedThisTick = p.AimAngleQ != p.LastSentAimAngleQ;
+
+        bool isSpawnProtected = _simTime < p.SpawnProtectUntil;
+        if (p.WasSpawnProtected && !isSpawnProtected)
+        {
+            p.WasSpawnProtected = false;
+            p.MovedOrChangedThisTick = true;
+        }
+        else
+        {
+            p.WasSpawnProtected = isSpawnProtected;
+        }
 
         if (!p.Alive)
         {
@@ -241,11 +259,8 @@ public sealed class GameWorld
                 RespawnPlayer(p);
             }
 
-            p.PendingRespawn = false;
             return;
         }
-
-        p.PendingRespawn = false;
 
         if (p.Reloading && _simTime >= p.ReloadCompleteAt)
         {
@@ -298,6 +313,7 @@ public sealed class GameWorld
         p.Alive = true;
         p.Reloading = false;
         p.SpawnProtectUntil = _simTime + GameConstants.SpawnProtectionSeconds;
+        p.WasSpawnProtected = true;
         p.MovedOrChangedThisTick = true;
         UpdatePlayerCell(p);
     }
@@ -314,6 +330,7 @@ public sealed class GameWorld
         shooter.Ammo--;
         shooter.NextFireAt = _simTime + GameConstants.FireCooldownSeconds;
         shooter.SpawnProtectUntil = 0.0; // Shooting immediately drops spawn protection.
+        shooter.WasSpawnProtected = false;
         shooter.MovedOrChangedThisTick = true;
         TotalValidShots++;
 
@@ -429,7 +446,7 @@ public sealed class GameWorld
                     float toX = target.X - ox;
                     float toY = target.Y - oy;
                     float proj = (toX * dirX) + (toY * dirY);
-                    if (proj < 0f || proj > bestDist)
+                    if (proj < -r || proj > bestDist + r)
                     {
                         continue;
                     }
@@ -437,8 +454,16 @@ public sealed class GameWorld
                     float perpSq = ((toX * toX) + (toY * toY)) - (proj * proj);
                     if (perpSq <= rSq)
                     {
-                        float hitDist = MathF.Max(0f, proj - MathF.Sqrt(MathF.Max(0f, rSq - perpSq)));
-                        if (hitDist < bestDist)
+                        float halfChord = MathF.Sqrt(MathF.Max(0f, rSq - perpSq));
+                        float enter = proj - halfChord;
+                        float exit = proj + halfChord;
+                        if (exit < 0f || enter > bestDist)
+                        {
+                            continue;
+                        }
+
+                        float hitDist = MathF.Max(0f, enter);
+                        if (hitDist < bestDist || best is null)
                         {
                             bestDist = hitDist;
                             best = target;
@@ -468,8 +493,7 @@ public sealed class GameWorld
             PlayerFlags otherFlags = BuildFlags(other);
             if (!observer.KnownObjects.Contains(other.Id))
             {
-                observer.KnownObjects.Add(other.Id);
-                observer.Peer.Send(new SpawnObjectPacket
+                SendStatus status = observer.Peer.Send(new SpawnObjectPacket
                 {
                     ObjectId = other.Id,
                     X = other.X,
@@ -479,6 +503,10 @@ public sealed class GameWorld
                     Flags = otherFlags,
                     Name = other.Name,
                 });
+                if (status == SendStatus.Queued)
+                {
+                    observer.KnownObjects.Add(other.Id);
+                }
             }
             else if (other.MovedOrChangedThisTick)
             {
@@ -516,12 +544,15 @@ public sealed class GameWorld
         for (int i = 0; i < _despawnScratch.Count; i++)
         {
             int deadOrFarId = _despawnScratch[i];
-            observer.KnownObjects.Remove(deadOrFarId);
-            observer.Peer.Send(new DespawnObjectPacket
+            SendStatus status = observer.Peer.Send(new DespawnObjectPacket
             {
                 ObjectId = deadOrFarId,
                 Reason = _players.ContainsKey(deadOrFarId) ? DespawnReason.LeftAoi : DespawnReason.Disconnected,
             });
+            if (status == SendStatus.Queued)
+            {
+                observer.KnownObjects.Remove(deadOrFarId);
+            }
         }
 
         // Send authoritative self status.
@@ -706,7 +737,7 @@ public sealed class GameWorld
         _grid[(newCy * _gridSide) + newCx].Add(p);
     }
 
-    private static string SanitizeName(string? name, int id)
+    internal static string SanitizeName(string? name, int id)
     {
         if (string.IsNullOrWhiteSpace(name))
         {
@@ -719,10 +750,35 @@ public sealed class GameWorld
         for (int i = 0; i < trimmed.Length && len < buf.Length; i++)
         {
             char c = trimmed[i];
-            if (!char.IsControl(c))
+            if (char.IsHighSurrogate(c))
             {
-                buf[len++] = c;
+                if (i + 1 < trimmed.Length && char.IsLowSurrogate(trimmed[i + 1]))
+                {
+                    if (len + 2 > buf.Length)
+                    {
+                        break;
+                    }
+
+                    buf[len++] = c;
+                    buf[len++] = trimmed[i + 1];
+                    i++;
+                }
+
+                continue;
             }
+
+            if (char.IsLowSurrogate(c))
+            {
+                continue;
+            }
+
+            UnicodeCategory category = char.GetUnicodeCategory(c);
+            if (category is UnicodeCategory.Control or UnicodeCategory.Format or UnicodeCategory.Surrogate)
+            {
+                continue;
+            }
+
+            buf[len++] = c;
         }
 
         return len == 0 ? $"P{id}" : new string(buf[..len]);
@@ -763,12 +819,13 @@ public sealed class GameWorld
         public bool IsMoving { get; internal set; }
         public bool PendingFire { get; internal set; }
         public bool PendingReload { get; internal set; }
-        public bool PendingRespawn { get; internal set; }
+        public bool WasSpawnProtected { get; internal set; }
         public bool MovedOrChangedThisTick { get; internal set; }
         public double NextFireAt { get; internal set; }
         public double ReloadCompleteAt { get; internal set; }
         public double RespawnAvailableAt { get; internal set; }
         public double SpawnProtectUntil { get; internal set; }
+        internal int ListIndex { get; set; } = -1;
         internal int CellX { get; set; }
         internal int CellY { get; set; }
         internal HashSet<int> KnownObjects { get; } = [];

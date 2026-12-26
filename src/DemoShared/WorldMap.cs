@@ -14,21 +14,21 @@ public sealed class WorldMap
         int tilesPerSide = GameConstants.DefaultTilesPerSide,
         int tileSize = GameConstants.DefaultTileSize)
     {
-        if (tilesPerSide < 32 || tilesPerSide % SectorTiles != 0)
+        if (tilesPerSide < SectorTiles || tilesPerSide > 1_024 || tilesPerSide % SectorTiles != 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(tilesPerSide), tilesPerSide, "Must be >= 32 and a multiple of 16.");
+            throw new ArgumentOutOfRangeException(nameof(tilesPerSide), tilesPerSide, "Must be in [16, 1024] and a multiple of 16.");
         }
 
-        if (tileSize < 8)
+        if (tileSize <= 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(tileSize), tileSize, "Tile size must be >= 8.");
+            throw new ArgumentOutOfRangeException(nameof(tileSize), tileSize, "Tile size must be positive.");
         }
 
         Seed = seed;
         TilesPerSide = tilesPerSide;
         TileSize = tileSize;
-        WorldSize = tilesPerSide * tileSize;
-        _solid = new byte[tilesPerSide * tilesPerSide];
+        WorldSize = checked(tilesPerSide * tileSize);
+        _solid = new byte[checked(tilesPerSide * tilesPerSide)];
 
         Generate();
     }
@@ -116,9 +116,45 @@ public sealed class WorldMap
             }
         }
 
-        // Guaranteed open fallback near center.
-        float mid = WorldSize * 0.5f;
-        return (mid, mid);
+        // Deterministic scan fallback so odd sector counts never spawn inside walls.
+        for (int ty = 1; ty < TilesPerSide - 1; ty++)
+        {
+            for (int tx = 1; tx < TilesPerSide - 1; tx++)
+            {
+                float cx = (tx + 0.5f) * TileSize;
+                float cy = (ty + 0.5f) * TileSize;
+                if (!IsBlockedCircle(cx, cy, radius + 6f))
+                {
+                    return (cx, cy);
+                }
+            }
+        }
+
+        for (int ty = 1; ty < TilesPerSide - 1; ty++)
+        {
+            for (int tx = 1; tx < TilesPerSide - 1; tx++)
+            {
+                float cx = (tx + 0.5f) * TileSize;
+                float cy = (ty + 0.5f) * TileSize;
+                if (!IsBlockedCircle(cx, cy, radius))
+                {
+                    return (cx, cy);
+                }
+            }
+        }
+
+        for (int ty = 1; ty < TilesPerSide - 1; ty++)
+        {
+            for (int tx = 1; tx < TilesPerSide - 1; tx++)
+            {
+                if (!IsSolidTile(tx, ty))
+                {
+                    return ((tx + 0.5f) * TileSize, (ty + 0.5f) * TileSize);
+                }
+            }
+        }
+
+        throw new InvalidOperationException("WorldMap contains no open spawn tile.");
     }
 
     /// <summary>

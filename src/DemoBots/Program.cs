@@ -8,25 +8,22 @@ using DuneNetworkingInfrastructure.Dispatch;
 using DuneNetworkingInfrastructure.Packets;
 using DuneNetworkingInfrastructure.Peers;
 
-string host = GetStringArg(args, "--host", "127.0.0.1");
-int port = GetIntArg(args, "--port", GameConstants.DefaultPort);
-int botCount = GetIntArg(args, "--bots", 1_000);
-int durationSeconds = GetIntArg(args, "--duration", 10);
-int inputHz = Math.Clamp(GetIntArg(args, "--input-hz", 10), 1, 30);
-
-IPAddress ip;
-if (!IPAddress.TryParse(host, out IPAddress? parsed))
+if (!TryGetStringArg(args, "--host", "127.0.0.1", out string host) ||
+    !TryGetIntArg(args, "--port", GameConstants.DefaultPort, 1, 65_535, out int port) ||
+    !TryGetIntArg(args, "--bots", 1_000, 1, 100_000, out int botCount) ||
+    !TryGetIntArg(args, "--duration", 10, 1, 86_400, out int durationSeconds) ||
+    !TryGetIntArg(args, "--input-hz", 10, 1, 30, out int inputHz))
 {
-    IPAddress[] resolved = await Dns.GetHostAddressesAsync(host);
-    ip = Array.Find(resolved, static a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-        ?? resolved[0];
-}
-else
-{
-    ip = parsed;
+    return 1;
 }
 
-var endpoint = new IPEndPoint(ip, port);
+if (string.IsNullOrWhiteSpace(host))
+{
+    Console.Error.WriteLine("Invalid --host value: cannot be empty or whitespace.");
+    return 1;
+}
+
+var endpoint = new DnsEndPoint(host, port);
 
 // Single shared dispatcher across ALL bots (avoids spawning thousands of threads).
 await using var sharedDispatcher = new ShardedWorkerDispatcher<BotState>(
@@ -52,7 +49,7 @@ var counters = new SwarmCounters();
 var clients = new List<DuneClient<BotState>>(botCount);
 var states = new List<BotState>(botCount);
 
-Console.WriteLine($"Spawning {botCount} real DuneClient TCP bots against {endpoint} for {durationSeconds}s...");
+Console.WriteLine($"Spawning {botCount} real DuneClient TCP bots against {host}:{port} for {durationSeconds}s...");
 var connectSw = Stopwatch.StartNew();
 
 using var connectGate = new SemaphoreSlim(64);
@@ -65,10 +62,12 @@ for (int i = 0; i < botCount; i++)
     connectTasks[i] = Task.Run(async () =>
     {
         await connectGate.WaitAsync();
+        DuneClient<BotState>? client = null;
+        bool addedToList = false;
         try
         {
             var botState = new BotState(id, counters);
-            var client = new DuneClient<BotState>(
+            client = new DuneClient<BotState>(
                 botState,
                 registry,
                 sharedDispatcher,
@@ -93,7 +92,6 @@ for (int i = 0; i < botCount; i++)
             ConnectResult res = await client.ConnectAsync();
             if (!res.IsSuccess)
             {
-                await client.DisposeAsync();
                 Interlocked.Increment(ref counters.ConnectFailures);
                 return;
             }
@@ -106,7 +104,6 @@ for (int i = 0; i < botCount; i++)
 
             if (!join.IsSuccess || !join.Response.Accepted)
             {
-                await client.DisposeAsync();
                 Interlocked.Increment(ref counters.ConnectFailures);
                 return;
             }
@@ -119,10 +116,20 @@ for (int i = 0; i < botCount; i++)
             {
                 clients.Add(client);
                 states.Add(botState);
+                addedToList = true;
             }
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException or System.Net.Sockets.SocketException)
+        {
+            Interlocked.Increment(ref counters.ConnectFailures);
         }
         finally
         {
+            if (client is not null && !addedToList)
+            {
+                await client.DisposeAsync();
+            }
+
             connectGate.Release();
         }
     });
@@ -137,6 +144,7 @@ long endTicks = Stopwatch.GetTimestamp() + (durationSeconds * Stopwatch.Frequenc
 long lastLog = Stopwatch.GetTimestamp();
 int stepDelayMs = Math.Max(1, 1_000 / inputHz);
 long intentsSent = 0;
+long sendDrops = 0;
 
 while (Stopwatch.GetTimestamp() < endTicks)
 {
@@ -153,13 +161,17 @@ while (Stopwatch.GetTimestamp() < endTicks)
         {
             intentsSent++;
         }
+        else
+        {
+            sendDrops++;
+        }
     }
 
     long now = Stopwatch.GetTimestamp();
     if (now - lastLog >= Stopwatch.Frequency)
     {
         Console.WriteLine(
-            $"[bots] alive={clients.Count(static c => c.IsConnected)} intents={intentsSent} selfUpdates={Interlocked.Read(ref counters.SelfUpdates)} shotsSeen={Interlocked.Read(ref counters.ShotsSeen)} damagesSeen={Interlocked.Read(ref counters.DamagesSeen)}");
+            $"[bots] alive={clients.Count(static c => c.IsConnected)} intents={intentsSent} sendDrops={sendDrops} selfUpdates={Interlocked.Read(ref counters.SelfUpdates)} shotsSeen={Interlocked.Read(ref counters.ShotsSeen)} damagesSeen={Interlocked.Read(ref counters.DamagesSeen)}");
         lastLog = now;
     }
 
@@ -173,33 +185,59 @@ await Parallel.ForEachAsync(clients, new ParallelOptions { MaxDegreeOfParallelis
 });
 
 Console.WriteLine(
-    $"DONE: connected={counters.Connected}/{botCount}, failures={counters.ConnectFailures}, intents={intentsSent}, selfUpdates={counters.SelfUpdates}, shotsSeen={counters.ShotsSeen}, damagesSeen={counters.DamagesSeen}");
+    $"DONE: connected={counters.Connected}/{botCount}, failures={counters.ConnectFailures}, intents={intentsSent}, sendDrops={sendDrops}, selfUpdates={counters.SelfUpdates}, shotsSeen={counters.ShotsSeen}, damagesSeen={counters.DamagesSeen}");
+return 0;
 
-static string GetStringArg(string[] args, string name, string fallback)
+static bool TryGetStringArg(string[] args, string name, string fallback, out string result)
 {
-    for (int i = 0; i < args.Length - 1; i++)
+    result = fallback;
+    for (int i = 0; i < args.Length; i++)
     {
-        if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase))
         {
-            return args[i + 1];
+            continue;
         }
+
+        if (i + 1 >= args.Length)
+        {
+            Console.Error.WriteLine($"Missing value for {name}.");
+            return false;
+        }
+
+        result = args[i + 1];
+        return true;
     }
 
-    return fallback;
+    return true;
 }
 
-static int GetIntArg(string[] args, string name, int fallback)
+static bool TryGetIntArg(string[] args, string name, int fallback, int min, int max, out int result)
 {
-    for (int i = 0; i < args.Length - 1; i++)
+    result = fallback;
+    for (int i = 0; i < args.Length; i++)
     {
-        if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase) &&
-            int.TryParse(args[i + 1], out int value))
+        if (!string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase))
         {
-            return value;
+            continue;
         }
+
+        if (i + 1 >= args.Length)
+        {
+            Console.Error.WriteLine($"Missing value for {name}.");
+            return false;
+        }
+
+        if (!int.TryParse(args[i + 1], out int value) || value < min || value > max)
+        {
+            Console.Error.WriteLine($"Invalid {name} value '{args[i + 1]}': must be an integer in [{min}, {max}].");
+            return false;
+        }
+
+        result = value;
+        return true;
     }
 
-    return fallback;
+    return true;
 }
 
 sealed class SwarmCounters

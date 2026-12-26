@@ -246,7 +246,7 @@ public sealed class AuthoritativeGameTests
         }, CancellationToken.None);
 
         var clients = new DuneClient<TestClientApp>[PlayerCount];
-        var connectGate = new SemaphoreSlim(64);
+        using var connectGate = new SemaphoreSlim(64);
         Task[] connectTasks = new Task[PlayerCount];
 
         for (int i = 0; i < PlayerCount; i++)

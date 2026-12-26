@@ -9,10 +9,17 @@ namespace DemoClient;
 /// </summary>
 public sealed class ClientState
 {
+    public sealed record InitConfig(
+        WorldMap Map,
+        float AoiRadius,
+        byte MaxHp,
+        byte MaxAmmo);
+
     private readonly Dictionary<int, RemoteObject> _objects = [];
     private readonly Queue<TracerVisual> _tracers = [];
     private readonly Dictionary<int, double> _hitFlashes = [];
     private readonly Lock _inputLock = new();
+    private readonly Lock _stateLock = new();
 
     private sbyte _inputMoveX;
     private sbyte _inputMoveY;
@@ -20,10 +27,21 @@ public sealed class ClientState
     private ActionFlags _pendingActions;
     private uint _inputSeq;
     private double _clockSeconds;
+    private InitConfig? _currentInit;
 
     public bool Joined { get; private set; }
     public int MyPlayerId { get; private set; }
     public WorldMap? Map { get; private set; }
+    public InitConfig? CurrentInit
+    {
+        get
+        {
+            using (_stateLock.EnterScope())
+            {
+                return _currentInit;
+            }
+        }
+    }
     public float AoiRadius { get; private set; }
     public byte MaxHp { get; private set; } = GameConstants.MaxHp;
     public byte MaxAmmo { get; private set; } = GameConstants.MaxAmmo;
@@ -60,23 +78,71 @@ public sealed class ClientState
 
     public void ApplyJoin(in JoinResponse resp)
     {
-        Joined = resp.Accepted;
-        MyPlayerId = resp.PlayerId;
-        Map = new WorldMap(resp.MapSeed, resp.TilesPerSide, resp.TileSize);
-        AoiRadius = resp.AoiRadius;
-        MaxAmmo = resp.MaxAmmo;
-        MaxHp = resp.MaxHp;
-        MyX = resp.SpawnX;
-        MyY = resp.SpawnY;
-        MyHp = resp.MaxHp;
-        MyAmmo = resp.MaxAmmo;
-        MyFlags = PlayerFlags.Alive;
+        if (!resp.Accepted)
+        {
+            using (_stateLock.EnterScope())
+            {
+                ResetSessionStateLocked();
+                Joined = false;
+                Map = null;
+                _currentInit = null;
+            }
+
+            return;
+        }
+
+        // Validate map bounds before mutating session state.
+        var map = new WorldMap(resp.MapSeed, resp.TilesPerSide, resp.TileSize);
+        float aoiRadius = float.IsFinite(resp.AoiRadius) && resp.AoiRadius > 0f ? resp.AoiRadius : GameConstants.AoiRadius;
+        float spawnX = float.IsFinite(resp.SpawnX) ? resp.SpawnX : map.WorldSize * 0.5f;
+        float spawnY = float.IsFinite(resp.SpawnY) ? resp.SpawnY : map.WorldSize * 0.5f;
+        var init = new InitConfig(map, aoiRadius, resp.MaxHp, resp.MaxAmmo);
+
+        using (_stateLock.EnterScope())
+        {
+            ResetSessionStateLocked();
+            Joined = true;
+            MyPlayerId = resp.PlayerId;
+            Map = map;
+            _currentInit = init;
+            AoiRadius = aoiRadius;
+            MaxAmmo = resp.MaxAmmo;
+            MaxHp = resp.MaxHp;
+            MyX = spawnX;
+            MyY = spawnY;
+            MyHp = resp.MaxHp;
+            MyAmmo = resp.MaxAmmo;
+            MyFlags = PlayerFlags.Alive;
+        }
+    }
+
+    private void ResetSessionStateLocked()
+    {
+        MyPlayerId = 0;
+        MyX = 0f;
+        MyY = 0f;
+        MyAimAngleQ = 0;
+        MyHp = 0;
+        MyAmmo = 0;
+        MyFlags = PlayerFlags.None;
+        MyKills = 0;
+        MyDeaths = 0;
+        OnlinePlayers = 0;
+        VisibleCount = 0;
+        LastAckedSeq = 0;
         _objects.Clear();
         _tracers.Clear();
         _hitFlashes.Clear();
+        using (_inputLock.EnterScope())
+        {
+            _inputSeq = 0;
+            _inputMoveX = 0;
+            _inputMoveY = 0;
+            _pendingActions = ActionFlags.None;
+        }
     }
 
-    public void SetBrowserInput(sbyte moveX, sbyte moveY, float aimRadians, bool fire, bool reload, bool respawn)
+    public void SetBrowserInput(sbyte moveX, sbyte moveY, float aimRadians, bool fire, bool reload)
     {
         using (_inputLock.EnterScope())
         {
@@ -91,11 +157,6 @@ public sealed class ClientState
             if (reload)
             {
                 _pendingActions |= ActionFlags.Reload;
-            }
-
-            if (respawn)
-            {
-                _pendingActions |= ActionFlags.Respawn;
             }
         }
     }
