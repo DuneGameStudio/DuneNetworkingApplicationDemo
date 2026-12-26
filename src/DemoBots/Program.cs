@@ -9,24 +9,31 @@ using DuneNetworkingInfrastructure.Packets;
 using DuneNetworkingInfrastructure.Peers;
 
 string host = GetStringArg(args, "--host", "127.0.0.1");
-int port = GetIntArg(args, "--port", GameConstants.DefaultPort);
-int botCount = GetIntArg(args, "--bots", 1_000);
-int durationSeconds = GetIntArg(args, "--duration", 10);
-int inputHz = Math.Clamp(GetIntArg(args, "--input-hz", 10), 1, 30);
-
-IPAddress ip;
-if (!IPAddress.TryParse(host, out IPAddress? parsed))
+if (!TryGetIntArg(args, "--port", GameConstants.DefaultPort, out int port) || port is < 1 or > 65_535)
 {
-    IPAddress[] resolved = await Dns.GetHostAddressesAsync(host);
-    ip = Array.Find(resolved, static a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-        ?? resolved[0];
-}
-else
-{
-    ip = parsed;
+    Console.Error.WriteLine("Invalid --port: expected integer in [1, 65535].");
+    return 1;
 }
 
-var endpoint = new IPEndPoint(ip, port);
+if (!TryGetIntArg(args, "--bots", 1_000, out int botCount) || botCount is < 1 or > 100_000)
+{
+    Console.Error.WriteLine("Invalid --bots: expected integer in [1, 100000].");
+    return 1;
+}
+
+if (!TryGetIntArg(args, "--duration", 10, out int durationSeconds) || durationSeconds is < 1 or > 86_400)
+{
+    Console.Error.WriteLine("Invalid --duration: expected integer in [1, 86400].");
+    return 1;
+}
+
+if (!TryGetIntArg(args, "--input-hz", 10, out int inputHz) || inputHz is < 1 or > 30)
+{
+    Console.Error.WriteLine("Invalid --input-hz: expected integer in [1, 30].");
+    return 1;
+}
+
+var endpoint = new DnsEndPoint(host, port);
 
 // Single shared dispatcher across ALL bots (avoids spawning thousands of threads).
 await using var sharedDispatcher = new ShardedWorkerDispatcher<BotState>(
@@ -52,7 +59,7 @@ var counters = new SwarmCounters();
 var clients = new List<DuneClient<BotState>>(botCount);
 var states = new List<BotState>(botCount);
 
-Console.WriteLine($"Spawning {botCount} real DuneClient UDP bots against {endpoint} for {durationSeconds}s...");
+Console.WriteLine($"Spawning {botCount} real DuneClient UDP bots against {host}:{port} for {durationSeconds}s...");
 var connectSw = Stopwatch.StartNew();
 
 using var connectGate = new SemaphoreSlim(64);
@@ -65,10 +72,12 @@ for (int i = 0; i < botCount; i++)
     connectTasks[i] = Task.Run(async () =>
     {
         await connectGate.WaitAsync();
+        DuneClient<BotState>? client = null;
+        bool registered = false;
         try
         {
             var botState = new BotState(id, counters);
-            var client = new DuneClient<BotState>(
+            client = new DuneClient<BotState>(
                 botState,
                 registry,
                 sharedDispatcher,
@@ -89,20 +98,28 @@ for (int i = 0; i < botCount; i++)
             UdpConnectResult res = await client.ConnectAsync();
             if (!res.IsSuccess)
             {
-                await client.DisposeAsync();
                 Interlocked.Increment(ref counters.ConnectFailures);
                 return;
             }
 
-            using var joinCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            CorrelationResult<JoinResponse> join = await client.SendRequestAsync<JoinRequest, JoinResponse>(
-                new JoinRequest { Name = $"Bot{id}" },
-                TimeSpan.FromSeconds(10),
-                cancellationToken: joinCts.Token);
+            CorrelationResult<JoinResponse> join = default;
+            const int MaxJoinAttempts = 4;
+            for (int attempt = 0; attempt < MaxJoinAttempts && client.IsConnected; attempt++)
+            {
+                using var joinCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                join = await client.SendRequestAsync<JoinRequest, JoinResponse>(
+                    new JoinRequest { Name = $"Bot{id}" },
+                    TimeSpan.FromSeconds(2),
+                    cancellationToken: joinCts.Token);
+
+                if (join.IsSuccess)
+                {
+                    break;
+                }
+            }
 
             if (!join.IsSuccess || !join.Response.Accepted)
             {
-                await client.DisposeAsync();
                 Interlocked.Increment(ref counters.ConnectFailures);
                 return;
             }
@@ -115,10 +132,20 @@ for (int i = 0; i < botCount; i++)
             {
                 clients.Add(client);
                 states.Add(botState);
+                registered = true;
             }
+        }
+        catch (Exception)
+        {
+            Interlocked.Increment(ref counters.ConnectFailures);
         }
         finally
         {
+            if (client is not null && !registered)
+            {
+                await client.DisposeAsync();
+            }
+
             connectGate.Release();
         }
     });
@@ -133,6 +160,7 @@ long endTicks = Stopwatch.GetTimestamp() + (durationSeconds * Stopwatch.Frequenc
 long lastLog = Stopwatch.GetTimestamp();
 int stepDelayMs = Math.Max(1, 1_000 / inputHz);
 long intentsSent = 0;
+long sendDrops = 0;
 
 while (Stopwatch.GetTimestamp() < endTicks)
 {
@@ -149,13 +177,17 @@ while (Stopwatch.GetTimestamp() < endTicks)
         {
             intentsSent++;
         }
+        else
+        {
+            sendDrops++;
+        }
     }
 
     long now = Stopwatch.GetTimestamp();
     if (now - lastLog >= Stopwatch.Frequency)
     {
         Console.WriteLine(
-            $"[bots] alive={clients.Count(static c => c.IsConnected)} intents={intentsSent} selfUpdates={Interlocked.Read(ref counters.SelfUpdates)} shotsSeen={Interlocked.Read(ref counters.ShotsSeen)} damagesSeen={Interlocked.Read(ref counters.DamagesSeen)}");
+            $"[bots] alive={clients.Count(static c => c.IsConnected)} intents={intentsSent} sendDrops={sendDrops} selfUpdates={Interlocked.Read(ref counters.SelfUpdates)} shotsSeen={Interlocked.Read(ref counters.ShotsSeen)} damagesSeen={Interlocked.Read(ref counters.DamagesSeen)}");
         lastLog = now;
     }
 
@@ -169,7 +201,8 @@ await Parallel.ForEachAsync(clients, new ParallelOptions { MaxDegreeOfParallelis
 });
 
 Console.WriteLine(
-    $"DONE: connected={counters.Connected}/{botCount}, failures={counters.ConnectFailures}, intents={intentsSent}, selfUpdates={counters.SelfUpdates}, shotsSeen={counters.ShotsSeen}, damagesSeen={counters.DamagesSeen}");
+    $"DONE: connected={counters.Connected}/{botCount}, failures={counters.ConnectFailures}, intents={intentsSent}, sendDrops={sendDrops}, selfUpdates={counters.SelfUpdates}, shotsSeen={counters.ShotsSeen}, damagesSeen={counters.DamagesSeen}");
+return 0;
 
 static string GetStringArg(string[] args, string name, string fallback)
 {
@@ -184,18 +217,18 @@ static string GetStringArg(string[] args, string name, string fallback)
     return fallback;
 }
 
-static int GetIntArg(string[] args, string name, int fallback)
+static bool TryGetIntArg(string[] args, string name, int fallback, out int value)
 {
     for (int i = 0; i < args.Length - 1; i++)
     {
-        if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase) &&
-            int.TryParse(args[i + 1], out int value))
+        if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase))
         {
-            return value;
+            return int.TryParse(args[i + 1], out value);
         }
     }
 
-    return fallback;
+    value = fallback;
+    return true;
 }
 
 sealed class SwarmCounters
@@ -209,9 +242,12 @@ sealed class SwarmCounters
 
 sealed class BotState(int seed, SwarmCounters counters)
 {
+    private static readonly long ExpiryTicks = (long)(GameConstants.RemoteObjectExpirySeconds * Stopwatch.Frequency);
+
     public readonly SwarmCounters Counters = counters;
     private readonly Lock _targetLock = new();
-    private readonly Dictionary<int, (float X, float Y)> _targets = [];
+    private readonly Dictionary<int, (float X, float Y, long LastSeenTicks)> _targets = [];
+    private readonly List<int> _expiredScratch = [];
     private uint _rng = (uint)(seed * 2654435761u) | 1u;
     private uint _seq;
     private int _dirTicksLeft;
@@ -230,9 +266,10 @@ sealed class BotState(int seed, SwarmCounters counters)
 
     public void OnSpawn(in SpawnObjectPacket pkt)
     {
+        long now = Stopwatch.GetTimestamp();
         using (_targetLock.EnterScope())
         {
-            _targets[pkt.ObjectId] = (pkt.X, pkt.Y);
+            _targets[pkt.ObjectId] = (pkt.X, pkt.Y, now);
         }
     }
 
@@ -243,12 +280,13 @@ sealed class BotState(int seed, SwarmCounters counters)
             return;
         }
 
+        long now = Stopwatch.GetTimestamp();
         using (_targetLock.EnterScope())
         {
             for (int i = 0; i < pkt.Count; i++)
             {
                 ObjectStateEntry e = pkt.Entries[i];
-                _targets[e.ObjectId] = (e.X, e.Y);
+                _targets[e.ObjectId] = (e.X, e.Y, now);
             }
         }
     }
@@ -274,10 +312,25 @@ sealed class BotState(int seed, SwarmCounters counters)
         bool fire = (WorldMap.NextUInt(ref _rng) % 10) == 0;
         float myX = Volatile.Read(ref X);
         float myY = Volatile.Read(ref Y);
+        long now = Stopwatch.GetTimestamp();
 
         using (_targetLock.EnterScope())
         {
-            foreach ((float tx, float ty) in _targets.Values)
+            _expiredScratch.Clear();
+            foreach (KeyValuePair<int, (float X, float Y, long LastSeenTicks)> kvp in _targets)
+            {
+                if (now - kvp.Value.LastSeenTicks > ExpiryTicks)
+                {
+                    _expiredScratch.Add(kvp.Key);
+                }
+            }
+
+            for (int i = 0; i < _expiredScratch.Count; i++)
+            {
+                _targets.Remove(_expiredScratch[i]);
+            }
+
+            foreach ((float tx, float ty, _) in _targets.Values)
             {
                 aimAngle = MathF.Atan2(ty - myY, tx - myX);
                 fire = (WorldMap.NextUInt(ref _rng) % 3) == 0;

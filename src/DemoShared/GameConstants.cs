@@ -25,5 +25,7 @@ public static class GameConstants
     public const double ReloadDurationSeconds = 1.25;
     public const double RespawnDelaySeconds = 2.00;
     public const double SpawnProtectionSeconds = 1.00;
+    public const double RemoteObjectExpirySeconds = 3.00;
+    public const int FullRefreshIntervalTicks = 20;
     public const float MuzzleOffset = 22f;
 }

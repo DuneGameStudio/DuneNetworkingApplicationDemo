@@ -12,10 +12,10 @@ A lightweight, **server-authoritative top-down 2D shooter proof of concept** run
 
 ## What It Shows
 
-- **100% server-authoritative over UDP:** Clients only send compact 10-byte `ActionIntentPacket` requests (`MoveX`, `MoveY`, `AimAngle`, `Fire` / `Reload` / `Respawn`) in `UnreliableSequenced` mode. Clients never send positions, hits, ammo, or health.
-- **Per-object directives:** The server validates every intent on a single-threaded fixed-tick loop driven by `ManualPumpDispatcher<GameWorld>` (zero simulation locks) and sends exact directives (`SpawnObject`, `BatchMoveObjects`, `ShotFired`, `ObjectDamaged`, `DespawnObject`, `SelfStatus`).
+- **100% server-authoritative over UDP:** Clients only send compact 9-byte payload `ActionIntentPacket` requests (`MoveX`, `MoveY`, `AimAngle`, `Fire` / `Reload`) in `UnreliableSequenced` mode. Clients never send positions, hits, ammo, or health.
+- **Per-object directives:** The server validates every intent on a single-threaded fixed-tick loop driven by `ManualPumpDispatcher<GameWorld>` (zero simulation locks) and packs per-tick observer updates (`SpawnObject`, `BatchMoveObjects`, `DespawnObject`, `SelfStatus`) via `DunePeer.SendBatch(1100, ...)`, with periodic full-AOI refreshes and client-side ghost expiry for self-healing over lossy UDP.
 - **MTU-safe replication:** Even a full 64-player `BatchMoveObjectsPacket` (`1,028 B`) fits inside `DuneNetworkingUDP`'s default `1,200 B` MTU (`1,187 B` payload) — zero IP fragmentation even with `DatagramAesGcmPacketCipher` (`+24 B`).
-- **Massive deterministic map:** Seeded `16,384 × 16,384` map (`256 × 256` tiles, `0` bytes map transfer), spatial hash grid (`256`-unit cells), and guaranteed shooter/victim notification.
+- **Massive deterministic map:** Seeded `16,384 × 16,384` map (`256 × 256` tiles, `0` bytes map transfer), spatial hash grid (`256`-unit cells), and AOI-cap bypass (`mustNotifyA` / `mustNotifyB`) so shooter/victim notifications aren't skipped in dense crowds (still sent over unreliable-sequenced UDP, not reliable transport).
 
 ## Projects
 
@@ -41,13 +41,14 @@ dotnet test -c Release
 
 ```bash
 # 1. Start the authoritative UDP server
-dotnet run -c Release --project src/DemoServer -- --port 7778 --max-connections 4096
+dotnet run -c Release --project src/DemoServer -- --port 7777 --max-connections 4096
 
-# 2. (Optional) Spawn 2,000 real UDP bots in another terminal
-dotnet run -c Release --project src/DemoBots -- --bots 2000 --host 127.0.0.1 --port 7778 --duration 15
+# 2. (Optional) Spawn 2,000 real UDP bots in another terminal (on Linux, raise open-file limit first)
+ulimit -n 4096
+dotnet run -c Release --project src/DemoBots -- --bots 2000 --host 127.0.0.1 --port 7777 --duration 15
 
 # 3. Play in your browser (connects a real DuneClient over UDP to DemoServer)
-dotnet run -c Release --project src/DemoClient -- --host 127.0.0.1 --port 7778 --web-port 8080
+dotnet run -c Release --project src/DemoClient -- --host 127.0.0.1 --port 7777 --web-port 8080
 # Open http://127.0.0.1:8080/
 ```
 

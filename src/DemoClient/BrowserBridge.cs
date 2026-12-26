@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.WebSockets;
 using System.Text;
@@ -12,22 +13,36 @@ namespace DemoClient;
 /// </summary>
 public sealed class BrowserBridge : IAsyncDisposable
 {
+    private const int MaxIncomingMessageBytes = 4_096;
+
     private readonly HttpListener _listener = new();
     private readonly byte[] _htmlBytes;
     private readonly ClientState _state;
+    private readonly string _allowedOriginLoopback;
+    private readonly string _allowedOriginLocalhost;
     private readonly CancellationTokenSource _cts = new();
-    private Task? _acceptTask;
-    private WebSocket? _activeSocket;
-    private WorldMap? _cachedInitMap;
-    private byte[]? _cachedInitPayload;
+    private readonly HashSet<Task> _wsTasks = [];
     private readonly Lock _socketLock = new();
+
+    private Task? _acceptTask;
+    private SocketSession? _activeSession;
+    private ClientState.InitConfig? _cachedInitConfig;
+    private byte[]? _cachedInitPayload;
+    private int _disposed;
 
     public BrowserBridge(int webPort, ClientState state)
     {
+        if (webPort is < 1 or > 65_535)
+        {
+            throw new ArgumentOutOfRangeException(nameof(webPort), webPort, "Web port must be between 1 and 65535.");
+        }
+
         _state = state;
         string htmlPath = Path.Combine(AppContext.BaseDirectory, "web", "index.html");
         _htmlBytes = File.ReadAllBytes(htmlPath);
-        Url = $"http://127.0.0.1:{webPort}/";
+        _allowedOriginLoopback = $"http://127.0.0.1:{webPort}";
+        _allowedOriginLocalhost = $"http://localhost:{webPort}";
+        Url = $"{_allowedOriginLoopback}/";
         _listener.Prefixes.Add(Url);
     }
 
@@ -41,51 +56,92 @@ public sealed class BrowserBridge : IAsyncDisposable
 
     public async Task PushSnapshotAsync()
     {
-        WebSocket? ws;
+        SocketSession? session;
         using (_socketLock.EnterScope())
         {
-            ws = _activeSocket;
+            session = _activeSession;
         }
 
-        if (ws is null || ws.State != WebSocketState.Open || !_state.Joined)
+        if (session is null || session.Socket.State != WebSocketState.Open || !_state.Joined)
         {
             return;
         }
 
-        byte[] payload = BuildStateJson(_state);
+        ClientState.InitConfig? initConfig = _state.CurrentInitConfig;
+        if (initConfig is null)
+        {
+            return;
+        }
+
+        byte[] statePayload = BuildStateJson(_state);
         try
         {
-            await ws.SendAsync(payload, WebSocketMessageType.Text, endOfMessage: true, _cts.Token).ConfigureAwait(false);
+            await session.SendLock.WaitAsync(_cts.Token).ConfigureAwait(false);
+            try
+            {
+                if (session.Socket.State != WebSocketState.Open)
+                {
+                    return;
+                }
+
+                if (!ReferenceEquals(session.LastSentInit, initConfig))
+                {
+                    byte[] initBytes = GetOrBuildInitPayload(initConfig);
+                    await session.Socket.SendAsync(initBytes, WebSocketMessageType.Text, endOfMessage: true, _cts.Token).ConfigureAwait(false);
+                    session.LastSentInit = initConfig;
+                }
+
+                await session.Socket.SendAsync(statePayload, WebSocketMessageType.Text, endOfMessage: true, _cts.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                session.SendLock.Release();
+            }
         }
-        catch (WebSocketException)
-        {
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException or OperationCanceledException)
         {
         }
     }
 
     public async ValueTask DisposeAsync()
     {
-        await _cts.CancelAsync().ConfigureAwait(false);
-        _listener.Stop();
-        _listener.Close();
-
-        WebSocket? ws;
-        using (_socketLock.EnterScope())
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
-            ws = _activeSocket;
-            _activeSocket = null;
+            return;
         }
 
-        ws?.Dispose();
+        await _cts.CancelAsync().ConfigureAwait(false);
+        try
+        {
+            _listener.Stop();
+            _listener.Close();
+        }
+        catch (HttpListenerException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        SocketSession? session;
+        Task[] pendingTasks;
+        using (_socketLock.EnterScope())
+        {
+            session = _activeSession;
+            _activeSession = null;
+            pendingTasks = [.. _wsTasks];
+        }
+
+        session?.Socket.Abort();
 
         if (_acceptTask is not null)
         {
             await _acceptTask.ConfigureAwait(false);
+        }
+
+        if (pendingTasks.Length > 0)
+        {
+            await Task.WhenAll(pendingTasks).ConfigureAwait(false);
         }
 
         _cts.Dispose();
@@ -109,59 +165,165 @@ public sealed class BrowserBridge : IAsyncDisposable
                 return;
             }
 
-            if (ctx.Request.IsWebSocketRequest && ctx.Request.Url?.AbsolutePath == "/ws")
+            string path = ctx.Request.Url?.AbsolutePath ?? "/";
+            if (string.Equals(path, "/ws", StringComparison.Ordinal))
             {
-                _ = Task.Run(() => HandleWebSocketAsync(ctx));
+                if (!ctx.Request.IsWebSocketRequest)
+                {
+                    await SendStatusAsync(ctx.Response, HttpStatusCode.BadRequest).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (!IsAllowedOrigin(ctx.Request))
+                {
+                    await SendStatusAsync(ctx.Response, HttpStatusCode.Forbidden).ConfigureAwait(false);
+                    continue;
+                }
+
+                TrackWebSocketTask(ctx);
+                continue;
             }
-            else
+
+            if (!string.Equals(path, "/", StringComparison.Ordinal))
+            {
+                await SendStatusAsync(ctx.Response, HttpStatusCode.NotFound).ConfigureAwait(false);
+                continue;
+            }
+
+            bool isGet = string.Equals(ctx.Request.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase);
+            bool isHead = string.Equals(ctx.Request.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase);
+            if (!isGet && !isHead)
+            {
+                ctx.Response.Headers["Allow"] = "GET, HEAD";
+                await SendStatusAsync(ctx.Response, HttpStatusCode.MethodNotAllowed).ConfigureAwait(false);
+                continue;
+            }
+
+            try
+            {
+                ctx.Response.StatusCode = (int)HttpStatusCode.OK;
+                ctx.Response.ContentType = "text/html; charset=utf-8";
+                ctx.Response.ContentLength64 = _htmlBytes.Length;
+                if (isGet)
+                {
+                    await ctx.Response.OutputStream.WriteAsync(_htmlBytes, _cts.Token).ConfigureAwait(false);
+                }
+
+                ctx.Response.Close();
+            }
+            catch (HttpListenerException) { }
+            catch (IOException) { }
+            catch (OperationCanceledException) { return; }
+            catch (ObjectDisposedException) { return; }
+        }
+    }
+
+    private bool IsAllowedOrigin(HttpListenerRequest request)
+    {
+        string? origin = request.Headers["Origin"];
+        if (string.IsNullOrEmpty(origin))
+        {
+            return true;
+        }
+
+        return string.Equals(origin, _allowedOriginLoopback, StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(origin, _allowedOriginLocalhost, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static ValueTask SendStatusAsync(HttpListenerResponse response, HttpStatusCode status)
+    {
+        try
+        {
+            response.StatusCode = (int)status;
+            response.ContentLength64 = 0;
+            response.Close();
+        }
+        catch (HttpListenerException) { }
+        catch (IOException) { }
+        catch (ObjectDisposedException) { }
+
+        return ValueTask.CompletedTask;
+    }
+
+    private void TrackWebSocketTask(HttpListenerContext ctx)
+    {
+        using (_socketLock.EnterScope())
+        {
+            if (_disposed != 0)
+            {
+                ctx.Response.Abort();
+                return;
+            }
+
+            Task? task = null;
+            task = Task.Run(async () =>
             {
                 try
                 {
-                    ctx.Response.ContentType = "text/html; charset=utf-8";
-                    ctx.Response.ContentLength64 = _htmlBytes.Length;
-                    await ctx.Response.OutputStream.WriteAsync(_htmlBytes, _cts.Token).ConfigureAwait(false);
-                    ctx.Response.OutputStream.Close();
+                    await HandleWebSocketAsync(ctx).ConfigureAwait(false);
                 }
-                catch (HttpListenerException) { }
-                catch (IOException) { }
-                catch (OperationCanceledException) { return; }
-                catch (ObjectDisposedException) { return; }
-            }
+                finally
+                {
+                    using (_socketLock.EnterScope())
+                    {
+                        if (task is not null)
+                        {
+                            _wsTasks.Remove(task);
+                        }
+                    }
+                }
+            });
+            _wsTasks.Add(task);
         }
     }
 
     private async Task HandleWebSocketAsync(HttpListenerContext ctx)
     {
-        HttpListenerWebSocketContext wsCtx = await ctx.AcceptWebSocketAsync(null).ConfigureAwait(false);
-        WebSocket ws = wsCtx.WebSocket;
-
-        using (_socketLock.EnterScope())
-        {
-            _activeSocket?.Dispose();
-            _activeSocket = ws;
-        }
+        WebSocket? ws = null;
+        SocketSession? session = null;
 
         try
         {
-            WorldMap? currentMap = _state.Map;
-            if (currentMap is not null)
+            HttpListenerWebSocketContext wsCtx = await ctx.AcceptWebSocketAsync(null).ConfigureAwait(false);
+            ws = wsCtx.WebSocket;
+            session = new SocketSession(ws);
+
+            ClientState.InitConfig? initConfig = _state.CurrentInitConfig;
+            if (initConfig is not null)
             {
-                byte[] initBytes;
-                using (_socketLock.EnterScope())
+                byte[] initBytes = GetOrBuildInitPayload(initConfig);
+                await session.SendLock.WaitAsync(_cts.Token).ConfigureAwait(false);
+                try
                 {
-                    if (!ReferenceEquals(_cachedInitMap, currentMap) || _cachedInitPayload is null)
+                    if (ws.State == WebSocketState.Open)
                     {
-                        _cachedInitMap = currentMap;
-                        _cachedInitPayload = BuildInitJson(_state, currentMap);
+                        await ws.SendAsync(initBytes, WebSocketMessageType.Text, endOfMessage: true, _cts.Token).ConfigureAwait(false);
+                        session.LastSentInit = initConfig;
                     }
-
-                    initBytes = _cachedInitPayload;
                 }
-
-                await ws.SendAsync(initBytes, WebSocketMessageType.Text, endOfMessage: true, _cts.Token).ConfigureAwait(false);
+                finally
+                {
+                    session.SendLock.Release();
+                }
             }
 
+            SocketSession? previous;
+            using (_socketLock.EnterScope())
+            {
+                if (_disposed != 0)
+                {
+                    return;
+                }
+
+                previous = _activeSession;
+                _activeSession = session;
+            }
+
+            previous?.Socket.Abort();
+
             byte[] recvBuf = new byte[1_024];
+            using var messageBuf = new MemoryStream(1_024);
+
             while (ws.State == WebSocketState.Open && !_cts.IsCancellationRequested)
             {
                 WebSocketReceiveResult result = await ws.ReceiveAsync(recvBuf, _cts.Token).ConfigureAwait(false);
@@ -170,32 +332,88 @@ public sealed class BrowserBridge : IAsyncDisposable
                     break;
                 }
 
-                if (result.MessageType == WebSocketMessageType.Text && result.EndOfMessage)
+                if (result.MessageType != WebSocketMessageType.Text)
                 {
-                    ApplyBrowserInput(recvBuf.AsSpan(0, result.Count));
+                    messageBuf.SetLength(0);
+                    continue;
+                }
+
+                if (messageBuf.Length + result.Count > MaxIncomingMessageBytes)
+                {
+                    try
+                    {
+                        await session.SendLock.WaitAsync(_cts.Token).ConfigureAwait(false);
+                        try
+                        {
+                            if (ws.State == WebSocketState.Open)
+                            {
+                                await ws.CloseAsync(
+                                    WebSocketCloseStatus.MessageTooBig,
+                                    "Message exceeds 4 KiB limit.",
+                                    _cts.Token).ConfigureAwait(false);
+                            }
+                        }
+                        finally
+                        {
+                            session.SendLock.Release();
+                        }
+                    }
+                    catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException or OperationCanceledException)
+                    {
+                    }
+
+                    break;
+                }
+
+                messageBuf.Write(recvBuf, 0, result.Count);
+                if (result.EndOfMessage)
+                {
+                    ApplyBrowserInput(messageBuf.GetBuffer().AsSpan(0, (int)messageBuf.Length));
+                    messageBuf.SetLength(0);
                 }
             }
         }
-        catch (WebSocketException)
+        catch (Exception ex) when (ex is HttpListenerException or WebSocketException or IOException or ObjectDisposedException or OperationCanceledException)
         {
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-        catch (OperationCanceledException)
-        {
+            if (ws is null)
+            {
+                try
+                {
+                    ctx.Response.Abort();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
         }
         finally
         {
-            using (_socketLock.EnterScope())
+            if (session is not null)
             {
-                if (ReferenceEquals(_activeSocket, ws))
+                using (_socketLock.EnterScope())
                 {
-                    _activeSocket = null;
+                    if (ReferenceEquals(_activeSession, session))
+                    {
+                        _activeSession = null;
+                    }
                 }
             }
 
-            ws.Dispose();
+            ws?.Dispose();
+        }
+    }
+
+    private byte[] GetOrBuildInitPayload(ClientState.InitConfig initConfig)
+    {
+        using (_socketLock.EnterScope())
+        {
+            if (!ReferenceEquals(_cachedInitConfig, initConfig) || _cachedInitPayload is null)
+            {
+                _cachedInitConfig = initConfig;
+                _cachedInitPayload = BuildInitJson(initConfig);
+            }
+
+            return _cachedInitPayload;
         }
     }
 
@@ -215,16 +433,16 @@ public sealed class BrowserBridge : IAsyncDisposable
             float aim = root.TryGetProperty("aim", out JsonElement aimEl) && aimEl.TryGetSingle(out float aimVal) && float.IsFinite(aimVal) ? aimVal : 0f;
             bool fire = root.TryGetProperty("fire", out JsonElement fireEl) && fireEl.ValueKind == JsonValueKind.True;
             bool reload = root.TryGetProperty("reload", out JsonElement relEl) && relEl.ValueKind == JsonValueKind.True;
-            bool respawn = root.TryGetProperty("respawn", out JsonElement respEl) && respEl.ValueKind == JsonValueKind.True;
-            _state.SetBrowserInput(mx, my, aim, fire, reload, respawn);
+            _state.SetBrowserInput(mx, my, aim, fire, reload);
         }
         catch (JsonException)
         {
         }
     }
 
-    private static byte[] BuildInitJson(ClientState state, WorldMap map)
+    private static byte[] BuildInitJson(ClientState.InitConfig initConfig)
     {
+        WorldMap map = initConfig.Map;
         var walls = new List<int[]>(2048);
 
         // Merge contiguous horizontal solid tiles into rects so JSON payload stays tiny.
@@ -253,9 +471,9 @@ public sealed class BrowserBridge : IAsyncDisposable
             tileSize = map.TileSize,
             tilesPerSide = map.TilesPerSide,
             worldSize = map.WorldSize,
-            aoiRadius = state.AoiRadius,
-            maxHp = state.MaxHp,
-            maxAmmo = state.MaxAmmo,
+            aoiRadius = FiniteOrZero(initConfig.AoiRadius),
+            maxHp = initConfig.MaxHp,
+            maxAmmo = initConfig.MaxAmmo,
             walls,
         });
     }
@@ -265,9 +483,9 @@ public sealed class BrowserBridge : IAsyncDisposable
         var sb = new StringBuilder(1_024);
         sb.Append("{\"type\":\"state\",\"me\":{\"id\":");
         sb.Append(state.MyPlayerId);
-        sb.Append(",\"x\":").Append(state.MyX.ToString("F1", System.Globalization.CultureInfo.InvariantCulture));
-        sb.Append(",\"y\":").Append(state.MyY.ToString("F1", System.Globalization.CultureInfo.InvariantCulture));
-        sb.Append(",\"aim\":").Append(AngleCodec.Dequantize(state.MyAimAngleQ).ToString("F3", System.Globalization.CultureInfo.InvariantCulture));
+        sb.Append(",\"x\":").Append(FiniteOrZero(state.MyX).ToString("F1", CultureInfo.InvariantCulture));
+        sb.Append(",\"y\":").Append(FiniteOrZero(state.MyY).ToString("F1", CultureInfo.InvariantCulture));
+        sb.Append(",\"aim\":").Append(FiniteOrZero(AngleCodec.Dequantize(state.MyAimAngleQ)).ToString("F3", CultureInfo.InvariantCulture));
         sb.Append(",\"hp\":").Append(state.MyHp);
         sb.Append(",\"ammo\":").Append(state.MyAmmo);
         sb.Append(",\"flags\":").Append((byte)state.MyFlags);
@@ -288,9 +506,9 @@ public sealed class BrowserBridge : IAsyncDisposable
 
             first = false;
             sb.Append("{\"id\":").Append(o.Id);
-            sb.Append(",\"x\":").Append(o.X.ToString("F1", System.Globalization.CultureInfo.InvariantCulture));
-            sb.Append(",\"y\":").Append(o.Y.ToString("F1", System.Globalization.CultureInfo.InvariantCulture));
-            sb.Append(",\"aim\":").Append(AngleCodec.Dequantize(o.AimAngleQ).ToString("F3", System.Globalization.CultureInfo.InvariantCulture));
+            sb.Append(",\"x\":").Append(FiniteOrZero(o.X).ToString("F1", CultureInfo.InvariantCulture));
+            sb.Append(",\"y\":").Append(FiniteOrZero(o.Y).ToString("F1", CultureInfo.InvariantCulture));
+            sb.Append(",\"aim\":").Append(FiniteOrZero(AngleCodec.Dequantize(o.AimAngleQ)).ToString("F3", CultureInfo.InvariantCulture));
             sb.Append(",\"hp\":").Append(o.Hp);
             sb.Append(",\"flags\":").Append((byte)o.Flags);
             sb.Append(",\"hit\":").Append(state.IsFlashing(o.Id) ? "true" : "false");
@@ -308,10 +526,10 @@ public sealed class BrowserBridge : IAsyncDisposable
 
             first = false;
             sb.Append('[');
-            sb.Append(t.FromX.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)).Append(',');
-            sb.Append(t.FromY.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)).Append(',');
-            sb.Append(t.ToX.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)).Append(',');
-            sb.Append(t.ToY.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)).Append(',');
+            sb.Append(FiniteOrZero(t.FromX).ToString("F1", CultureInfo.InvariantCulture)).Append(',');
+            sb.Append(FiniteOrZero(t.FromY).ToString("F1", CultureInfo.InvariantCulture)).Append(',');
+            sb.Append(FiniteOrZero(t.ToX).ToString("F1", CultureInfo.InvariantCulture)).Append(',');
+            sb.Append(FiniteOrZero(t.ToY).ToString("F1", CultureInfo.InvariantCulture)).Append(',');
             sb.Append((byte)t.HitKind).Append(']');
         }
 
@@ -319,5 +537,14 @@ public sealed class BrowserBridge : IAsyncDisposable
         return Encoding.UTF8.GetBytes(sb.ToString());
     }
 
+    private static float FiniteOrZero(float value) => float.IsFinite(value) ? value : 0f;
+
     public static string EscapeJson(string s) => JsonEncodedText.Encode(s).ToString();
+
+    private sealed class SocketSession(WebSocket socket)
+    {
+        public WebSocket Socket { get; } = socket;
+        public SemaphoreSlim SendLock { get; } = new(1, 1);
+        public ClientState.InitConfig? LastSentInit { get; set; }
+    }
 }

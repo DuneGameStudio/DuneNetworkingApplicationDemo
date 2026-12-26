@@ -9,8 +9,18 @@ using DuneNetworkingInfrastructure.Dispatch;
 using DuneNetworkingInfrastructure.Peers;
 
 string host = GetStringArg(args, "--host", "127.0.0.1");
-int port = GetIntArg(args, "--port", GameConstants.DefaultPort);
-int webPort = GetIntArg(args, "--web-port", GameConstants.DefaultWebPort);
+if (!TryGetIntArg(args, "--port", GameConstants.DefaultPort, out int port) || port is < 1 or > 65_535)
+{
+    Console.Error.WriteLine("Invalid --port: expected integer in [1, 65535].");
+    return 1;
+}
+
+if (!TryGetIntArg(args, "--web-port", GameConstants.DefaultWebPort, out int webPort) || webPort is < 1 or > 65_535)
+{
+    Console.Error.WriteLine("Invalid --web-port: expected integer in [1, 65535].");
+    return 1;
+}
+
 string name = GetStringArg(args, "--name", $"Player{Random.Shared.Next(100, 999)}");
 
 var state = new ClientState();
@@ -40,30 +50,52 @@ await using var client = new DuneClient<ClientState>(
     });
 
 Console.WriteLine($"Connecting via UDP to DemoServer {host}:{port} as '{name}'...");
-UdpConnectResult conn = await client.ConnectAsync(cts.Token);
+UdpConnectResult conn;
+try
+{
+    conn = await client.ConnectAsync(cts.Token);
+}
+catch (OperationCanceledException)
+{
+    return 0;
+}
+
 if (!conn.IsSuccess)
 {
     Console.Error.WriteLine($"Failed to connect: {conn.SocketError} (TimedOut={conn.TimedOut})");
-    return;
+    return 1;
 }
 
 DunePeer<ClientState>? joinedPeer = client.Peer;
-JoinResponse? initialJoin = await TryJoinWithRetriesAsync(client, pump, name, cts.Token);
+JoinResponse? initialJoin = await TryJoinWithRetriesAsync(client, pump, name, maxAttempts: 5, cts.Token);
 if (initialJoin is null)
 {
+    if (cts.IsCancellationRequested)
+    {
+        return 0;
+    }
+
     Console.Error.WriteLine("Join rejected or timed out after retries.");
-    return;
+    return 1;
 }
 
-state.ApplyJoin(initialJoin.Value);
+if (!state.ApplyJoin(initialJoin.Value))
+{
+    Console.Error.WriteLine("Server returned invalid join parameters.");
+    return 1;
+}
 
 await using var bridge = new BrowserBridge(webPort, state);
 bridge.Start();
 Console.WriteLine($"Joined over UDP as Player #{state.MyPlayerId}! Open {bridge.Url} in your browser to play.");
 
 const double FrameSeconds = 1.0 / 30.0;
+const int MaxReJoinAttempts = 5;
 long frameTicks = (long)(FrameSeconds * Stopwatch.Frequency);
 long nextFrame = Stopwatch.GetTimestamp();
+DunePeer<ClientState>? reJoinPeer = null;
+int reJoinAttempts = 0;
+long nextReJoinAt = 0;
 
 while (!cts.IsCancellationRequested &&
        client.State is ClientConnectionState.Connected or ClientConnectionState.Reconnecting)
@@ -77,12 +109,53 @@ while (!cts.IsCancellationRequested &&
         // Re-join cleanly if the client reconnected onto a fresh UDP session.
         if (!ReferenceEquals(activePeer, joinedPeer))
         {
-            JoinResponse? reJoin = await TryJoinWithRetriesAsync(client, pump, name, cts.Token);
-            if (reJoin is not null)
+            if (!ReferenceEquals(activePeer, reJoinPeer))
             {
-                state.ApplyJoin(reJoin.Value);
-                joinedPeer = activePeer;
-                Console.WriteLine($"Reconnected and re-joined as Player #{state.MyPlayerId}!");
+                reJoinPeer = activePeer;
+                reJoinAttempts = 0;
+                nextReJoinAt = 0;
+            }
+
+            if (reJoinAttempts >= MaxReJoinAttempts)
+            {
+                Console.Error.WriteLine("Reconnect re-join failed after maximum retries.");
+                break;
+            }
+
+            if (Stopwatch.GetTimestamp() >= nextReJoinAt)
+            {
+                (JoinResponse? response, bool rejected) = await TryJoinOnceAsync(client, pump, name, cts.Token);
+                if (cts.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                if (rejected)
+                {
+                    Console.Error.WriteLine("Reconnect re-join was rejected by the server.");
+                    break;
+                }
+
+                if (response is not null)
+                {
+                    if (!state.ApplyJoin(response.Value))
+                    {
+                        Console.Error.WriteLine("Server returned invalid join parameters on reconnect.");
+                        break;
+                    }
+
+                    joinedPeer = activePeer;
+                    reJoinPeer = null;
+                    reJoinAttempts = 0;
+                    nextReJoinAt = 0;
+                    Console.WriteLine($"Reconnected and re-joined as Player #{state.MyPlayerId}!");
+                }
+                else
+                {
+                    reJoinAttempts++;
+                    long backoffMs = 250L * reJoinAttempts;
+                    nextReJoinAt = Stopwatch.GetTimestamp() + ((backoffMs * Stopwatch.Frequency) / 1_000);
+                }
             }
         }
         else
@@ -118,38 +191,59 @@ while (!cts.IsCancellationRequested &&
 }
 
 await client.DisconnectAsync();
+return 0;
 
-static async Task<JoinResponse?> TryJoinWithRetriesAsync(
+static async Task<(JoinResponse? Response, bool Rejected)> TryJoinOnceAsync(
     DuneClient<ClientState> client,
     ManualPumpDispatcher<ClientState> pump,
     string playerName,
     CancellationToken ct)
 {
-    const int MaxAttempts = 5;
-    for (int attempt = 0; attempt < MaxAttempts && !ct.IsCancellationRequested && client.IsConnected; attempt++)
-    {
-        ValueTask<CorrelationResult<JoinResponse>> joinTask = client.SendRequestAsync<JoinRequest, JoinResponse>(
-            new JoinRequest { Name = playerName },
-            TimeSpan.FromSeconds(1),
-            cancellationToken: ct);
+    ValueTask<CorrelationResult<JoinResponse>> joinTask = client.SendRequestAsync<JoinRequest, JoinResponse>(
+        new JoinRequest { Name = playerName },
+        TimeSpan.FromSeconds(1),
+        cancellationToken: ct);
 
-        while (!joinTask.IsCompleted)
+    while (!joinTask.IsCompleted)
+    {
+        pump.Pump();
+        try
         {
-            pump.Pump();
-            try
-            {
-                await Task.Delay(5, ct);
-            }
-            catch (OperationCanceledException)
-            {
-                return null;
-            }
+            await Task.Delay(5, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return (null, false);
+        }
+    }
+
+    CorrelationResult<JoinResponse> joinRes = await joinTask;
+    if (!joinRes.IsSuccess)
+    {
+        return (null, false);
+    }
+
+    return joinRes.Response.Accepted ? (joinRes.Response, false) : (null, true);
+}
+
+static async Task<JoinResponse?> TryJoinWithRetriesAsync(
+    DuneClient<ClientState> client,
+    ManualPumpDispatcher<ClientState> pump,
+    string playerName,
+    int maxAttempts,
+    CancellationToken ct)
+{
+    for (int attempt = 0; attempt < maxAttempts && !ct.IsCancellationRequested && client.IsConnected; attempt++)
+    {
+        (JoinResponse? response, bool rejected) = await TryJoinOnceAsync(client, pump, playerName, ct);
+        if (rejected)
+        {
+            return null;
         }
 
-        CorrelationResult<JoinResponse> joinRes = await joinTask;
-        if (joinRes.IsSuccess)
+        if (response is not null)
         {
-            return joinRes.Response.Accepted ? joinRes.Response : null;
+            return response;
         }
     }
 
@@ -169,16 +263,16 @@ static string GetStringArg(string[] args, string name, string fallback)
     return fallback;
 }
 
-static int GetIntArg(string[] args, string name, int fallback)
+static bool TryGetIntArg(string[] args, string name, int fallback, out int value)
 {
     for (int i = 0; i < args.Length - 1; i++)
     {
-        if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase) &&
-            int.TryParse(args[i + 1], out int value))
+        if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase))
         {
-            return value;
+            return int.TryParse(args[i + 1], out value);
         }
     }
 
-    return fallback;
+    value = fallback;
+    return true;
 }

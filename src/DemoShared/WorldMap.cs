@@ -14,9 +14,9 @@ public sealed class WorldMap
         int tilesPerSide = GameConstants.DefaultTilesPerSide,
         int tileSize = GameConstants.DefaultTileSize)
     {
-        if (tilesPerSide < 32 || tilesPerSide % SectorTiles != 0)
+        if (tilesPerSide < 16 || tilesPerSide > 1024 || tilesPerSide % SectorTiles != 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(tilesPerSide), tilesPerSide, "Must be >= 32 and a multiple of 16.");
+            throw new ArgumentOutOfRangeException(nameof(tilesPerSide), tilesPerSide, "Must be between 16 and 1024 and a multiple of 16.");
         }
 
         if (tileSize < 8)
@@ -27,8 +27,8 @@ public sealed class WorldMap
         Seed = seed;
         TilesPerSide = tilesPerSide;
         TileSize = tileSize;
-        WorldSize = tilesPerSide * tileSize;
-        _solid = new byte[tilesPerSide * tilesPerSide];
+        WorldSize = checked(tilesPerSide * tileSize);
+        _solid = new byte[checked(tilesPerSide * tilesPerSide)];
 
         Generate();
     }
@@ -116,7 +116,20 @@ public sealed class WorldMap
             }
         }
 
-        // Guaranteed open fallback near center.
+        // Guaranteed open fallback: scan sector border/interior tiles so odd sector counts never land inside a solid wall.
+        for (int ty = 1; ty < TilesPerSide - 1; ty++)
+        {
+            for (int tx = 1; tx < TilesPerSide - 1; tx++)
+            {
+                float cx = (tx + 0.5f) * TileSize;
+                float cy = (ty + 0.5f) * TileSize;
+                if (!IsBlockedCircle(cx, cy, radius))
+                {
+                    return (cx, cy);
+                }
+            }
+        }
+
         float mid = WorldSize * 0.5f;
         return (mid, mid);
     }

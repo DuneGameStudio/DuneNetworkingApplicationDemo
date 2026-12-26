@@ -10,7 +10,6 @@ public enum ActionFlags : byte
     None = 0,
     Fire = 1 << 0,
     Reload = 1 << 1,
-    Respawn = 1 << 2,
 }
 
 /// <summary>Authoritative state flags broadcast by the server for each player object.</summary>
@@ -47,6 +46,11 @@ public static class AngleCodec
 
     public static short Quantize(float radians)
     {
+        if (!float.IsFinite(radians))
+        {
+            return 0;
+        }
+
         float wrapped = MathF.Atan2(MathF.Sin(radians), MathF.Cos(radians));
         return (short)Math.Clamp((int)MathF.Round(wrapped * ToShortScale), -32767, 32767);
     }
@@ -119,7 +123,7 @@ public struct JoinResponse : ICorrelatedPacketData<JoinResponse>
 }
 
 /// <summary>
-/// Client -&gt; Server intent request (10 bytes total).
+/// Client -&gt; Server intent request (9 bytes payload).
 /// The client NEVER reports positions, hits, ammo, or health — only requested inputs.
 /// </summary>
 public struct ActionIntentPacket : IPacketData<ActionIntentPacket>
@@ -283,7 +287,7 @@ public struct BatchMoveObjectsPacket : IPacketData<BatchMoveObjectsPacket>
 
     public bool TryWrite(ref PacketWriter writer)
     {
-        if (Count < 0 || Count > ushort.MaxValue || (Count > 0 && Entries is null))
+        if (Entries is null || Count < 0 || Count > Entries.Length || Count > ushort.MaxValue)
         {
             return false;
         }
@@ -295,7 +299,7 @@ public struct BatchMoveObjectsPacket : IPacketData<BatchMoveObjectsPacket>
 
         for (int i = 0; i < Count; i++)
         {
-            ObjectStateEntry e = Entries![i];
+            ObjectStateEntry e = Entries[i];
             if (!writer.TryWriteInt32(e.ObjectId) ||
                 !writer.TryWriteSingle(e.X) ||
                 !writer.TryWriteSingle(e.Y) ||
